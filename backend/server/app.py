@@ -64,6 +64,7 @@ from server.social_routes import router as social_router
 from server.synthetic_creator_routes import router as synthetic_creator_router
 from server.onoff_routes import router as onoff_router
 from server.traction_routes import router as traction_router
+from server import stellar_escrow_routes
 
 
 @asynccontextmanager
@@ -100,6 +101,7 @@ async def lifespan(app: FastAPI):
 
     media_task = asyncio.create_task(media_maintenance.run_forever())
     report_task = asyncio.create_task(creator_report.run_forever())
+    escrow_task = asyncio.create_task(stellar_escrow_routes.run_forever())
 
     # Restart resilience: mark any payment_intents that were left as 'pending'
     # (i.e. the process crashed before Arc could confirm) as 'failed' so they
@@ -149,7 +151,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    for task in (telegram_task, x_task, media_task, report_task):
+    for task in (telegram_task, x_task, media_task, report_task, escrow_task):
         if task and not task.done():
             task.cancel()
             try:
@@ -222,6 +224,7 @@ app.include_router(radar_router)
 app.include_router(synthetic_creator_router)
 app.include_router(onoff_router)
 app.include_router(traction_router)
+app.include_router(stellar_escrow_routes.router)
 
 request_hits: Dict[str, Deque[datetime]] = defaultdict(deque)
 
