@@ -23,7 +23,12 @@ Off unless `STELLAR_ESCROW_ENABLED=true` and `STELLAR_ESCROW_SPONSOR_SECRET` is 
 | `POST /v1/stellar/escrows/{account}/tx` | brand (`fund`), brand or creator (`release`) | unsigned tx to sign on the device; `fund` only after on-chain verification passes |
 | `POST /v1/stellar/escrows/{account}/submit` | same | Xiaolee fee-bumps and submits the signed tx, only if it is exactly the expected one |
 
-A lifespan job submits the pre-authorized refund of funded escrows after the deadline
+`/tx` and `/submit` first check on Horizon that the transaction can succeed (the brand holds the
+USDC; the creator can receive it) and answer `409` otherwise: a transaction that fails inside a
+ledger would cost a fee and burn the escrow sequence used by the refund (threat model T17).
+
+A lifespan job submits the pre-authorized refund of funded escrows after the deadline (waiting
+while the brand cannot receive it)
 (`STELLAR_ESCROW_REFUND_CHECK_S`, default 60 s). Status: `created → funded → released | refunded`
 (`closed` if the account was closed outside the API). The chain is the source of truth.
 
@@ -45,7 +50,7 @@ RUN_STELLAR_TESTNET=1 ../.venv/bin/pytest tests/test_stellar_escrow_testnet.py -
 ```
 
 The offline guards were mutation-tested: disabling the tx matcher, the party check, the
-funded-only refund filter or the deadline margin each makes tests fail.
+funded-only refund filter, the deadline margin or any of the account pre-checks each makes tests fail.
 
 The Testnet run prints every escrow id and transaction hash; they can be
 checked on https://stellar.expert/explorer/testnet.
@@ -79,6 +84,7 @@ U = `test_stellar_escrow_unit.py`, T = `test_stellar_escrow_testnet.py`.
 | Tests cover the release, the refund and every unauthorized attempt (D1) | — | T: 16 network-rejected attempts listed below |
 | No single party can move funds (Annex A) | thresholds 2, weights 1/1/2 | T: brand, creator, Xiaolee, old key, outsider alone all `tx_bad_auth` |
 | No one can cancel the refund (Annex A) | low threshold 2 | T: bump sequence by brand, creator, sponsor all `tx_bad_auth`; signer/threshold changes by one party `tx_bad_auth` |
+| Back to the brand after the deadline: a failed transaction must not destroy that path (D1) | `_preflight`, `refund_due`, `can_receive`, `can_spend` | T: failed release kills the refund (why the guard exists); route tests: nothing doomed is submitted |
 | Release and refund exclude each other (Annex A) | refund seq = lock seq + 1 | T: refund after release fails; release (already signed by both) after refund fails |
 | Closing returns the sponsored reserves to Xiaolee (Annex A) | `account_merge` in release and refund | T: sponsor `num_sponsoring == 0` after both escrows close |
 | Known boundary between steps 1 and 2 (Annex A) | escrow key exists only in memory inside `create_escrow` | U: verifier rejects an escrow whose master key is still active; threat model to cover it |
@@ -114,6 +120,19 @@ before deadline · refund after release · release after refund.
 - Creator USDC trustline must exist before release (sponsored by Xiaolee, D2).
 - Brand wallet registration with proof of key ownership (sets `users.stellar_wallet`, D2).
 - Mainnet decision on atomic funding (threat model T8-T10).
+
+## Testnet evidence (2026-12-22, after the pre-check fixes)
+
+| Run | Escrow account | 1 create | 2 lock | 3 fund | 4 close |
+|---|---|---|---|---|---|
+| Release | [`GCMMRA…PJVR`](https://stellar.expert/explorer/testnet/account/GCMMRAED5HKBKXUMQ3AYPJD5PZXLEVQ54MPB5IEPWDKD3QX3MA5OPJVR) | [`4eb15786…`](https://stellar.expert/explorer/testnet/tx/4eb15786c40013564ce4221d0aad3669bfaf6f08e3bf2e9f19b537392848bb69) | [`e8a220d7…`](https://stellar.expert/explorer/testnet/tx/e8a220d75d00c1cc57326fba22f75c1167f6a5e9fe01da9bc9fb4181181b8f6f) | [`16a33f5e…`](https://stellar.expert/explorer/testnet/tx/16a33f5e1bea0824e9db04095887bebe726a804d054ea9669a1ee90b103be543) | [`02493b4b…`](https://stellar.expert/explorer/testnet/tx/02493b4be0bf71ec93c84b8ba93ad92d23ea8a5f8f59694379f87dd4dbfaccb8) |
+| Refund | [`GCVLRQ…BKCA`](https://stellar.expert/explorer/testnet/account/GCVLRQA6PWZ7JKJNM3I6TCS5JVZHVKEZHCUEPL3N63RQHPW5VHHJBKCA) | [`8b5c924c…`](https://stellar.expert/explorer/testnet/tx/8b5c924cccc5e060d9976445e0378a14a7d129c55adfc5107790f70964877fa2) | [`b562d914…`](https://stellar.expert/explorer/testnet/tx/b562d9147b462dc41717d5a94bb157be89f55662f91e28ea6f02ed48b9d2ad97) | [`4974c3ab…`](https://stellar.expert/explorer/testnet/tx/4974c3ab98c275234d209c29960059c17ede25a2fc6614e89762da07ebc5c373) | [`37df3fd4…`](https://stellar.expert/explorer/testnet/tx/37df3fd4db854d6f97b147fc0f3eb9e0c9af869ab0975a9ca7ca79612149496a) |
+| API: release | [`GC5ABU…L6XZ`](https://stellar.expert/explorer/testnet/account/GC5ABU7NAQRIS6LM7JUVNKTWDWRQ7EQFYEZBQW7R6QAX3YWEPE57L6XZ) | [`6239bae6…`](https://stellar.expert/explorer/testnet/tx/6239bae60d07dff7de3db52cf0184700492a8a2a3c677abf4a986beab4a38a8b) | [`49ba3e86…`](https://stellar.expert/explorer/testnet/tx/49ba3e8625f34b159b4912f7f5cd9e2e90c1a288c3f10fcbfb2d6327bfd27417) | [`3457c4f3…`](https://stellar.expert/explorer/testnet/tx/3457c4f3bc7b9fc4a3b6beb4aae150599300f43a14cf79a462e1782cb0c919d6) | [`1eef9732…`](https://stellar.expert/explorer/testnet/tx/1eef973278853c6219719925a4f9afc2f491cf13b12f5fcaeb17e6ccc23b2c4c) |
+| API: refund (job) | [`GBIQ4T…GOZU`](https://stellar.expert/explorer/testnet/account/GBIQ4TORGBVCX3B6IYEN3Y3HRW74TTMQJYBGRYS3FXGTAH7KLJYIGOZU) | [`0f68eb49…`](https://stellar.expert/explorer/testnet/tx/0f68eb49e43cbdbe60c8ef056ceeb3b29e846f077d125dcf974921667efef3c3) | [`b34a5065…`](https://stellar.expert/explorer/testnet/tx/b34a5065a5761c18bdd4a2cfeafdae69a5f894400b70d4e9d2fe0cfae450266f) | [`b95b550f…`](https://stellar.expert/explorer/testnet/tx/b95b550f464633abbc56d2cf9200c957b27880c1e74173f322dc4c366c49269b) | [`f3f5389a…`](https://stellar.expert/explorer/testnet/tx/f3f5389a69f54631bbb460db54b60cad5a4281aebd001509864e51c993a997a8) |
+
+**Why the pre-checks exist** (threat T17): on escrow [`GAS5F5…J7IR`](https://stellar.expert/explorer/testnet/account/GAS5F5I5FPCOAYJXQJJNVH4Q3INSLWTFYCRECV5JMKDT3APLGPVOJ7IR) a release to a creator without
+a USDC trustline was sent straight to the network and failed: [`cb94d964…`](https://stellar.expert/explorer/testnet/tx/cb94d9644f5973a9ab2ac2996d27b095634e35abb8af57cf5ce44eaec86352cd). The refund submitted
+after the deadline was then rejected with `tx_bad_seq`. The API now refuses to submit that release.
 
 ## Testnet evidence (2026-12-16)
 

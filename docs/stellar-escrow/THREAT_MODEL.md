@@ -30,15 +30,32 @@ escrowed funds.
 | T5 | Escrow's own key used after setup | Elevation | master weight 0 before funding; key never stored | Testnet: old master key → `tx_bad_auth` |
 | T6 | Setup window: between steps 1 and 2 the escrow key controls the account | Elevation | account is empty then; key lives only in memory inside `create_escrow`; funding only after `verify_escrow` sees master 0 | Unit: verifier rejects active master key |
 | T7 | Backend shows a malicious escrow (wrong signers, refund to someone else, no deadline) | Spoofing / Tampering | `check_escrow_account` + `check_refund_tx` before funding: exact signer set, thresholds, trustline, refund contents, refund hash = signer, sequence still valid | Unit: 14 account + 7 refund mutations + hash mismatch rejected. **Open: must run on the device, not only in the backend (D-3)** |
-| T8 | Refund killed by a failed submission: a failed tx still consumes the sequence, so a refund submitted on an empty or under-funded escrow after the deadline dies forever | Denial of service | job submits refunds only for escrows it saw funded; funding refused within `MIN_FUNDING_WINDOW` (10 min) of the deadline; API builds the fund tx with the exact amount | Unit: deadline-margin cases; route test: job ignores unfunded escrows |
+| T8 | Refund killed by a failed submission: a tx that fails inside a ledger still consumes the sequence, so a refund submitted on an empty escrow after the deadline dies forever | Denial of service | job submits refunds only for escrows it saw funded and only if the brand can receive; funding refused within `MIN_FUNDING_WINDOW` (10 min) of the deadline; API builds the fund tx with the exact amount | Unit: deadline-margin cases; route tests: job ignores unfunded escrows and waits for the brand trustline |
 | T9 | Dust griefing: someone sends a small amount to the escrow before the brand funds, so the brand's payment hits the limit and the escrow can never be funded | Denial of service | verifier refuses funding if the escrow already holds funds; escrow is abandoned | Unit: "already funded" rejected. **Residual: reserves stay locked (T10)** |
 | T10 | Sponsor reserves locked: an escrow that is never funded cannot be closed (refund would fail), so its ~3 XLM of sponsored reserves stay locked | Denial of service (cost) | per-brand cap of unfunded escrows (`STELLAR_ESCROW_MAX_UNFUNDED`, default 3); Testnet only. **Mainnet recommendation: atomic funding (the brand's deposit in the same transaction that locks the rules), already validated on Testnet in `docs/instawards-spike/spike_atomic_funding.js`; it removes T8, T9 and T10 together** | Route test: cap returns 429 |
-| T11 | Fee drain: attacker makes Xiaolee pay fees for arbitrary transactions | Denial of service (cost) | the API fee-bumps only the exact fund/release tx of an escrow it created (`matches`), only for its parties; bad-auth txs are rejected before entering a ledger and pay no fee | Route tests: 7 forged tx variants + garbage XDR → 400, nothing submitted |
+| T11 | Fee drain: attacker makes Xiaolee pay fees for arbitrary or doomed transactions | Denial of service (cost) | the API fee-bumps only the exact fund/release tx of an escrow it created (`matches`), only for its parties, and only after `_preflight` confirms it can succeed (brand holds the USDC, escrow still safe to fund); bad-auth txs are rejected before entering a ledger and pay no fee | Route tests: 7 forged tx variants + garbage XDR → 400; brand without USDC → 409; nothing submitted |
 | T12 | Release and refund both execute | Tampering | both use the same sequence number | Testnet: refund after release and release after refund both fail |
 | T13 | Brand never approves delivered work | Repudiation | out of scope by design (SOW: no forced payment, no arbiter); the brand only gets the money back after the deadline | — |
 | T14 | API lies about status | Spoofing | chain is the source of truth; every escrow exposes its account, refund XDR and tx hashes for Stellar Expert | public `GET /v1/stellar/escrows/{account}` |
 | T15 | Issuer-level controls on USDC (freeze, clawback) | Elevation (third party) | outside the escrow's control; document the Testnet USDC issuer flags in the final report | — |
 | T16 | Escrow details are public (amount, parties) | Information disclosure | accepted: public verifiability is the goal | — |
+| T17 | Release that fails on-chain (creator has no account or USDC trustline, brand account gone) consumes the escrow sequence: the pre-authorized refund is dead and the USDC stays locked unless brand and creator sign again | Denial of service | `_preflight` checks both accounts on Horizon when the tx is built and again before submitting; nothing is submitted if it would fail | Testnet: failed release → `op_no_trust`, then refund → `tx_bad_seq`. Route tests: 409 on `/tx` and `/submit`, nothing submitted. Residual: see below |
+| T18 | Orphan account: step 1 succeeds and step 2 fails, leaving an escrow that is never offered for funding | Denial of service (cost) | no user funds involved (funding needs a stored, verified escrow); about 2 XLM of Testnet sponsor reserves stay locked | accepted for Testnet |
+
+## Residual risk: failed transactions and the refund (T8, T17)
+
+The pre-checks run in the Xiaolee backend, so they do not cover:
+
+- a state change in the seconds between the check and the ledger;
+- a party submitting a signed transaction straight to Horizon (the release needs both signatures;
+  the refund needs none after the deadline). If the brand has removed its own USDC trustline,
+  anyone can submit the refund, let it fail and burn it.
+
+In these cases the funds are not lost or taken: they stay in the escrow and can leave only with
+the brand's and the creator's signatures together. But the unilateral refund is gone. The app must
+never offer to remove the USDC trustline while an escrow is open. Stellar consumes the sequence of
+any failed transaction, so this cannot be fully closed with a pre-authorized transaction; the
+Mainnet design review must revisit it.
 
 ## Notes on the sponsor co-signature (deviation D-2)
 
