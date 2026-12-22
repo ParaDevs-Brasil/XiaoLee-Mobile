@@ -551,3 +551,24 @@ class OnoffKyc(Base):
     subject: Mapped[str] = mapped_column(String(8), default='person') # person | business
     customer_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class StellarEscrow(Base):
+    """Escrow nativo Stellar de um milestone (Instawards D1, server/integrations/stellar_escrow.py).
+    A rede é a fonte da verdade; esta linha só guarda o que o app precisa para montar e
+    acompanhar as transações. `refund_xdr` é público: qualquer um pode verificar e enviar."""
+    __tablename__ = 'stellar_escrows'
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)       # marca que criou
+    campaign_id: Mapped[Optional[int]] = mapped_column(ForeignKey("campaigns.id"), nullable=True, index=True)
+    escrow_account: Mapped[str] = mapped_column(String(56), unique=True)
+    brand_account: Mapped[str] = mapped_column(String(56), index=True)
+    creator_account: Mapped[str] = mapped_column(String(56), index=True)
+    amount: Mapped[str] = mapped_column(String(32))                                 # decimal exato, 7 casas
+    deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    refund_xdr: Mapped[str] = mapped_column(Text)
+    refund_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default='created', index=True)  # created | funded | released | refunded | closed
+    setup_tx_hashes: Mapped[str] = mapped_column(Text)                              # "hashA,hashB"
+    fund_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    close_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)

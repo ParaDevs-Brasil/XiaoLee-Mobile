@@ -284,6 +284,17 @@ class Settings:
     stellar_x402_wallet: str = os.getenv("STELLAR_X402_WALLET", "")
     stellar_x402_price_xlm: float = float(os.getenv("STELLAR_X402_PRICE_XLM", "0.5"))
     stellar_x402_enabled: bool = os.getenv("STELLAR_X402_ENABLED", "true").lower() == "true"
+    # Escrow nativo por milestone (Instawards D1, server/stellar_escrow_routes.py). Só Testnet.
+    stellar_escrow_enabled: bool = os.getenv("STELLAR_ESCROW_ENABLED", "false").lower() == "true"
+    # Patrocinador: paga reservas e fee-bump; nunca é signatário do escrow. Chave dedicada.
+    stellar_escrow_sponsor_secret: str = os.getenv("STELLAR_ESCROW_SPONSOR_SECRET", "")
+    # USDC de Testnet da Circle (mesmo issuer de stellar_adapter.USDC_TESTNET_ISSUER).
+    stellar_escrow_usdc_issuer: str = os.getenv(
+        "STELLAR_ESCROW_USDC_ISSUER", "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+    )
+    # Escrows criados e ainda não depositados por marca: cada um prende ~3 XLM de reserva da Xiaolee.
+    stellar_escrow_max_unfunded: int = int(os.getenv("STELLAR_ESCROW_MAX_UNFUNDED", "3"))
+    stellar_escrow_refund_check_s: int = max(10, int(os.getenv("STELLAR_ESCROW_REFUND_CHECK_S", "60")))
 
     # Headers CORS permitidos.
     cors_allowed_headers: list[str] = None
