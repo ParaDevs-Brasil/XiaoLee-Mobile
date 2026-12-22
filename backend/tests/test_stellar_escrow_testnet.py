@@ -181,6 +181,39 @@ def test_refund_path_after_deadline(env, monkeypatch):
     assert _acc(server, sponsor.public_key)["num_sponsoring"] == 0  # all reserves back to Xiaolee
 
 
+# ── Why the API and the refund job pre-check accounts (network behaviour) ───────────────────
+
+def test_release_that_fails_on_chain_kills_the_refund(env, monkeypatch):
+    """A tx that fails inside a ledger still consumes the escrow sequence, which the
+    pre-authorized refund depends on. This is what `release_blocker` prevents."""
+    monkeypatch.setattr(se, "MIN_FUNDING_WINDOW", 5)
+    server, sponsor, brand, usd = env["server"], env["sponsor"], env["brand"], env["usd"]
+    creator = Keypair.random()  # exists, but has no USDC trustline
+    httpx.get("https://friendbot.stellar.org", params={"addr": creator.public_key}, timeout=60).raise_for_status()
+    setup, _ = _setup(dict(env, creator=creator), 20)
+    eid = setup.escrow_id
+    # the pre-checks, against real Horizon records
+    assert not se.can_receive(server, creator.public_key, usd, AMOUNT)  # no trustline
+    assert se.can_receive(server, env["creator"].public_key, usd, AMOUNT)
+    assert se.can_receive(server, brand.public_key, usd, AMOUNT) and se.can_spend(server, brand.public_key, usd, AMOUNT)
+    assert not se.can_spend(server, brand.public_key, usd, "100000")
+    assert se.get_account(server, Keypair.random().public_key) is None
+
+    seq = int(_acc(server, eid)["sequence"])
+    rel = se.build_release_tx(server, eid, brand.public_key, creator.public_key, usd, AMOUNT)
+    rel.sign(brand)
+    rel.sign(creator)
+    print(f"FAILED    release without trustline: {se.fee_bump(rel, sponsor, NET).hash_hex()}")
+    _rejected("release to a creator without trustline",
+              lambda: se.submit_signed(server, rel.to_xdr(), sponsor), "op_no_trust")
+    assert int(_acc(server, eid)["sequence"]) == seq + 1  # consumed although it failed
+
+    time.sleep(30)
+    _rejected("refund after a failed release", lambda: se.submit_refund(server, setup.refund_xdr, sponsor),
+              "tx_bad_seq")
+    assert _bal(server, eid) == "100.0000000"  # money only leaves if brand and creator sign again
+
+
 # ── End to end through the API (real Testnet, real signing, nothing faked) ──────────────────
 
 @pytest.mark.asyncio
@@ -256,7 +289,7 @@ async def test_api_end_to_end(env, db_session, monkeypatch):
         do(eid2, "fund", hb, s["brand"])
         brand_before = float(_bal(s["server"], s["brand"].public_key))
         time.sleep(30)
-        assert await routes.refund_due(db_session, s["server"], s["sponsor"]) == 1
+        assert await routes.refund_due(db_session, s["server"], s["sponsor"], s["usd"]) == 1
         pub = client.get(f"/v1/stellar/escrows/{eid2}").json()
         print(f"API refund {pub['close_tx_hash']}")
         assert pub["status"] == "refunded"

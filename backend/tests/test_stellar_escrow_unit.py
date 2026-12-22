@@ -8,6 +8,7 @@ import copy
 
 import pytest
 from stellar_sdk import Account, Asset, Keypair, TransactionBuilder
+from stellar_sdk.exceptions import NotFoundError
 from stellar_sdk.signer import Signer
 
 from server.integrations import stellar_escrow as se
@@ -157,3 +158,46 @@ def test_matches_accepts_only_the_exact_tx(ctx):
     assert se.matches(good.set_timeout(60).build().to_xdr(), ctx["escrow"], ops)
     assert not se.matches("garbage", ctx["escrow"], ops)
     assert not se.matches(ctx["refund_xdr"], ctx["escrow"], ops)  # refund pays brand, not creator
+
+
+# ── pre-checks before submitting (Horizon account records faked) ────────────
+
+class _Accounts:
+    def __init__(self, balances):
+        self.balances = balances
+
+    def accounts(self):
+        return self
+
+    def account_id(self, _):
+        return self
+
+    def call(self):
+        if self.balances is None:
+            raise NotFoundError(type("R", (), {"status_code": 404, "text": "", "json": lambda s=None: {}})())
+        return {"balances": self.balances}
+
+
+_USD = Asset("USDC", Keypair.random().public_key)
+
+
+def _usd_line(**over):
+    return {"asset_code": "USDC", "asset_issuer": _USD.issuer, "balance": "150", "limit": "1000",
+            "buying_liabilities": "0", "selling_liabilities": "0", **over}
+
+
+@pytest.mark.parametrize("balances,receive,spend", [
+    ([_usd_line()], True, True),
+    ([_usd_line(balance="99.9999999")], True, False),
+    ([_usd_line(selling_liabilities="60")], True, False),
+    ([_usd_line(limit="249")], False, True),
+    ([_usd_line(buying_liabilities="800")], False, True),
+    ([_usd_line(is_authorized=False)], False, False),
+    ([_usd_line(asset_issuer=Keypair.random().public_key)], False, False),
+    ([{"asset_type": "native", "balance": "5000"}], False, False),
+    (None, False, False),  # account does not exist
+])
+def test_can_receive_and_can_spend(balances, receive, spend):
+    server = _Accounts(balances)
+    assert se.can_receive(server, "G", _USD, "100") is receive
+    assert se.can_spend(server, "G", _USD, "100") is spend

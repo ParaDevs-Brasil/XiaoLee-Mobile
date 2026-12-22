@@ -10,7 +10,8 @@ stellar_escrow_routes.py — API of the native Stellar milestone escrow (Instawa
 run_forever (lifespan task) submits the pre-authorized refund of funded escrows after the deadline.
 
 Rules: Xiaolee fee-bumps only the exact fund/release tx of an escrow it created (se.matches), never
-anything else; the network, not this API, decides who can move funds. Off unless
+anything else, and only after checking on-chain that it can succeed (_preflight): a failed tx would
+burn the escrow sequence and kill the refund. The network, not this API, decides who can move funds. Off unless
 STELLAR_ESCROW_ENABLED=true, and Testnet only (SOW). The chain is the source of truth.
 """
 
@@ -29,7 +30,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from stellar_sdk import Asset, Keypair, Server, StrKey
-from stellar_sdk.exceptions import BadRequestError, NotFoundError
+from stellar_sdk.exceptions import BadRequestError
 
 import database.database as _dbmod
 from database.database import get_db_session
@@ -140,6 +141,23 @@ def _require(row: StellarEscrow, action: str, wallet: Optional[str]) -> None:
         raise HTTPException(409, f"escrow is {row.status}; {action} needs {wanted}")
 
 
+async def _preflight(server: Server, sponsor: Keypair, asset: Asset, row: StellarEscrow, action: str) -> None:
+    """409 if the tx would fail on-chain (or, for funding, if the escrow is not safe to fund)."""
+    if action == "fund":
+        problems = await run_in_threadpool(
+            se.verify_escrow, server, row.escrow_account, row.refund_xdr, row.brand_account,
+            row.creator_account, sponsor.public_key, asset, row.amount, int(_utc(row.deadline).timestamp()))
+        if problems:
+            raise HTTPException(409, {"error": "escrow failed verification; do not fund", "problems": problems})
+        if not await run_in_threadpool(se.can_spend, server, row.brand_account, asset, row.amount):
+            raise HTTPException(409, "your Stellar wallet does not have enough USDC")
+        return
+    if not await run_in_threadpool(se.can_receive, server, row.creator_account, asset, row.amount):
+        raise HTTPException(409, "the creator cannot receive USDC yet (missing account or USDC trustline)")
+    if await run_in_threadpool(se.get_account, server, row.brand_account) is None:
+        raise HTTPException(409, "the brand account no longer exists")
+
+
 @router.post("", response_model=EscrowView, status_code=201)
 async def create(body: CreateEscrow, authorization: Optional[str] = Header(default=None),
                  db: AsyncSession = Depends(get_db_session)):
@@ -202,12 +220,7 @@ async def unsigned_tx(account: str, body: TxRequest, authorization: Optional[str
     user = await _resolve_user(db, authorization, strict=True)
     row = await _get(db, account)
     _require(row, body.action, user.stellar_wallet)
-    if body.action == "fund":
-        problems = await run_in_threadpool(
-            se.verify_escrow, server, row.escrow_account, row.refund_xdr, row.brand_account,
-            row.creator_account, sponsor.public_key, asset, row.amount, int(_utc(row.deadline).timestamp()))
-        if problems:
-            raise HTTPException(409, {"error": "escrow failed verification; do not fund", "problems": problems})
+    await _preflight(server, sponsor, asset, row, body.action)
     source, ops = _expected(row, body.action, asset)
     tx = await run_in_threadpool(se.build_unsigned, server, source, ops)
     return {"action": body.action, "unsigned_xdr": tx.to_xdr(), "network_passphrase": se.TESTNET}
@@ -223,6 +236,7 @@ async def submit(account: str, body: SubmitRequest, authorization: Optional[str]
     source, ops = _expected(row, body.action, asset)
     if not se.matches(body.signed_xdr, source, ops):
         raise HTTPException(400, f"signed transaction is not the {body.action} transaction of this escrow")
+    await _preflight(server, sponsor, asset, row, body.action)  # state may have changed since /tx
     try:
         tx_hash = await run_in_threadpool(se.submit_signed, server, body.signed_xdr, sponsor)
     except BadRequestError as e:
@@ -238,26 +252,31 @@ async def submit(account: str, body: SubmitRequest, authorization: Optional[str]
 
 # ── Refund job ──────────────────────────────────────────────────────────────────────────────
 
-async def refund_due(db: AsyncSession, server: Server, sponsor: Keypair) -> int:
+async def refund_due(db: AsyncSession, server: Server, sponsor: Keypair, asset: Asset) -> int:
     """Submit the pre-authorized refund of every funded escrow past its deadline.
-    Only funded ones: a refund that fails on an empty escrow still burns its sequence number."""
+    Only when it can succeed: a failed refund burns its sequence number. So the escrow must be funded
+    and the brand able to receive; otherwise wait (the refund never expires)."""
     now = datetime.now(timezone.utc)
     # ponytail: filters deadlines in Python (funded rows are few); move to SQL if they grow.
     rows = (await db.execute(select(StellarEscrow).where(StellarEscrow.status == "funded"))).scalars().all()
     done = 0
     for row in (r for r in rows if _utc(r.deadline) <= now):
-        try:
-            row.close_tx_hash = await run_in_threadpool(se.submit_refund, server, row.refund_xdr, sponsor)
-            row.status = "refunded"
-            done += 1
-        except BadRequestError as e:
-            try:  # account gone = someone already closed it (e.g. the brand submitted the refund)
-                await run_in_threadpool(server.load_account, row.escrow_account)
-                log.warning("stellar escrow refund %s rejected: %s", row.escrow_account,
-                            (e.extras or {}).get("result_codes"))
-            except NotFoundError:
-                row.status = "closed"
-        await db.commit()
+        blocker = "brand cannot receive USDC (trustline missing or full)"
+        if await run_in_threadpool(se.can_receive, server, row.brand_account, asset, row.amount):
+            try:
+                row.close_tx_hash = await run_in_threadpool(se.submit_refund, server, row.refund_xdr, sponsor)
+                row.status = "refunded"
+                done += 1
+                await db.commit()
+                continue
+            except BadRequestError as e:
+                blocker = (e.extras or {}).get("result_codes")
+        # account gone = someone already closed it (e.g. the brand submitted the refund)
+        if await run_in_threadpool(se.get_account, server, row.escrow_account) is None:
+            row.status = "closed"
+            await db.commit()
+        else:
+            log.warning("stellar escrow refund %s waiting: %s", row.escrow_account, blocker)
     return done
 
 
@@ -267,9 +286,9 @@ async def run_forever() -> None:
         return
     while True:
         try:
-            server, sponsor, _ = _ctx()
+            server, sponsor, asset = _ctx()
             async with _dbmod.SessionLocal() as db:
-                n = await refund_due(db, server, sponsor)
+                n = await refund_due(db, server, sponsor, asset)
             if n:
                 log.info("stellar escrow: %d refunds submitted", n)
         except Exception as exc:

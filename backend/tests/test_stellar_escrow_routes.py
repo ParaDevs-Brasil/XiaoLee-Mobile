@@ -8,7 +8,8 @@ Rules these tests lock:
 - the escrow is public (anyone can verify), but only its parties get or submit transactions;
 - Xiaolee fee-bumps only the exact fund/release tx of that escrow, never anything else;
 - funding is refused if the on-chain verification finds any problem;
-- the job refunds only funded escrows past the deadline, and marks escrows closed elsewhere.
+- nothing is submitted that would fail on-chain (brand without USDC, creator or brand without trustline);
+- the job refunds only funded escrows past the deadline whose brand can receive, and marks escrows closed elsewhere.
 Network calls (Horizon) are faked; tx matching runs for real.
 """
 from __future__ import annotations
@@ -24,7 +25,7 @@ import pytest_asyncio
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from stellar_sdk import Account, Asset, Keypair, TransactionBuilder
-from stellar_sdk.exceptions import BadRequestError, NotFoundError
+from stellar_sdk.exceptions import BadRequestError
 
 os.environ.setdefault("JWT_SECRET", "route-test-jwt-secret-32-chars-ok")
 os.environ.setdefault("ENCRYPTION_KEY", "route-test-encryption-key-xxxxxx")
@@ -52,6 +53,17 @@ class Fake:
         self.problems: list = []
         self.reject: BadRequestError | None = None
         self.gone: set = set()
+        self.no_receive: set = set()
+        self.no_spend: set = set()
+
+    def get_account(self, server, account):
+        return None if account in self.gone else {}
+
+    def can_receive(self, server, account, asset, amount):
+        return account not in self.no_receive
+
+    def can_spend(self, server, account, asset, amount):
+        return account not in self.no_spend
 
     def create_escrow(self, server, sponsor, brand, creator, asset, amount, deadline):
         self.created.append((brand, creator, amount, deadline))
@@ -105,7 +117,8 @@ async def db(db_session, monkeypatch):
         routes.settings, stellar_escrow_enabled=True, stellar_escrow_sponsor_secret=SPONSOR.secret,
         stellar_network="testnet", stellar_escrow_usdc_issuer=ISSUER, stellar_escrow_max_unfunded=2))
     fake = Fake()
-    for name in ("create_escrow", "verify_escrow", "build_unsigned", "submit_signed", "submit_refund"):
+    for name in ("create_escrow", "verify_escrow", "build_unsigned", "submit_signed", "submit_refund",
+                 "get_account", "can_receive", "can_spend"):
         monkeypatch.setattr(se, name, getattr(fake, name))
     db_session.fake = fake
     yield db_session
@@ -306,22 +319,12 @@ async def test_submit_reports_network_rejection_and_keeps_status(db):
 
 # ── refund job ───────────────────────────────────────────────────────────────
 
-class FakeServer:
-    def __init__(self, gone=()):
-        self.gone = set(gone)
-
-    def load_account(self, account):
-        if account in self.gone:
-            raise NotFoundError(type("R", (), {"status_code": 404, "text": "", "json": lambda s=None: {}})())
-        return Account(account, 1)
-
-
 async def test_refund_job_only_funded_and_past_deadline(db):
     due = await _escrow(db, "funded", deadline_in=-10)
     not_due = await _escrow(db, "funded", deadline_in=3600)
     unfunded = await _escrow(db, "created", deadline_in=-10)  # refund would fail and burn its sequence
     released = await _escrow(db, "released", deadline_in=-10)
-    assert await routes.refund_due(db, FakeServer(), SPONSOR) == 1
+    assert await routes.refund_due(db, None, SPONSOR, USD) == 1
     assert db.fake.refunds == [due.refund_xdr]
     for row, status in ((due, "refunded"), (not_due, "funded"), (unfunded, "created"), (released, "released")):
         await db.refresh(row)
@@ -332,7 +335,8 @@ async def test_refund_job_only_funded_and_past_deadline(db):
 async def test_refund_job_marks_closed_when_account_is_gone(db):
     row = await _escrow(db, "funded", deadline_in=-10)
     db.fake.reject = _rejected()
-    assert await routes.refund_due(db, FakeServer(gone={row.escrow_account}), SPONSOR) == 0
+    db.fake.gone = {row.escrow_account}
+    assert await routes.refund_due(db, None, SPONSOR, USD) == 0
     await db.refresh(row)
     assert row.status == "closed"
 
@@ -340,6 +344,46 @@ async def test_refund_job_marks_closed_when_account_is_gone(db):
 async def test_refund_job_keeps_funded_on_transient_rejection(db):
     row = await _escrow(db, "funded", deadline_in=-10)
     db.fake.reject = _rejected()
-    await routes.refund_due(db, FakeServer(), SPONSOR)
+    await routes.refund_due(db, None, SPONSOR, USD)
     await db.refresh(row)
     assert row.status == "funded"  # retried next cycle
+
+
+# ── nothing that would fail on-chain is submitted ────────────────────────────
+
+@pytest.mark.parametrize("action,status,attr,who", [
+    ("fund", "created", "no_spend", BRAND),
+    ("release", "funded", "no_receive", CREATOR),
+    ("release", "funded", "gone", BRAND),
+])
+async def test_blocked_on_tx_and_on_submit(db, action, status, attr, who):
+    row = await _escrow(db, status=status)
+    h = await _login(db, "brand", BRAND)
+    url = f"/v1/stellar/escrows/{row.escrow_account}"
+    signed = client.post(f"{url}/tx", json={"action": action}, headers=h).json()["unsigned_xdr"]
+    setattr(db.fake, attr, {who})  # state changes after the device got the tx
+    assert client.post(f"{url}/tx", json={"action": action}, headers=h).status_code == 409
+    r = client.post(f"{url}/submit", json={"action": action, "signed_xdr": signed}, headers=h)
+    assert r.status_code == 409 and db.fake.submitted == []
+    await db.refresh(row)
+    assert row.status == status
+
+
+async def test_fund_submit_reverifies_the_escrow(db):
+    row = await _escrow(db)
+    h = await _login(db, "brand", BRAND)
+    url = f"/v1/stellar/escrows/{row.escrow_account}"
+    signed = client.post(f"{url}/tx", json={"action": "fund"}, headers=h).json()["unsigned_xdr"]
+    db.fake.problems = ["escrow already holds funds"]
+    r = client.post(f"{url}/submit", json={"action": "fund", "signed_xdr": signed}, headers=h)
+    assert r.status_code == 409 and db.fake.submitted == []
+
+
+async def test_refund_job_waits_for_the_brand_trustline(db):
+    row = await _escrow(db, "funded", deadline_in=-10)
+    db.fake.no_receive = {BRAND}
+    assert await routes.refund_due(db, None, SPONSOR, USD) == 0
+    await db.refresh(row)
+    assert (row.status, db.fake.refunds) == ("funded", [])  # not submitted: it would burn the refund
+    db.fake.no_receive = set()
+    assert await routes.refund_due(db, None, SPONSOR, USD) == 1

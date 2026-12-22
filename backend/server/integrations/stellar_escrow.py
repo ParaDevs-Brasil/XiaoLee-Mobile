@@ -41,6 +41,7 @@ from stellar_sdk import (
     TransactionBuilder,
     TransactionEnvelope,
 )
+from stellar_sdk.exceptions import NotFoundError
 from stellar_sdk.signer import Signer
 
 BASE_FEE = 100
@@ -216,6 +217,38 @@ def verify_escrow(server: Server, escrow_id: str, refund_xdr: str, brand: str, c
     """Annex A step 3 check against live Horizon state. Empty list = safe to fund."""
     acc = server.accounts().account_id(escrow_id).call()
     return check_escrow_account(acc, refund_xdr, brand, creator, sponsor, asset, amount, deadline, passphrase)
+
+
+# Pre-checks before Xiaolee submits anything. A tx that fails inside a ledger still charges the fee
+# and consumes the source sequence; on an escrow that kills the pre-authorized refund.
+
+def get_account(server: Server, account: str) -> Optional[dict]:
+    try:
+        return server.accounts().account_id(account).call()
+    except NotFoundError:
+        return None
+
+
+def _line(server: Server, account: str, asset: Asset) -> Optional[dict]:
+    acc = get_account(server, account)
+    for b in acc["balances"] if acc else []:
+        if (b.get("asset_code"), b.get("asset_issuer")) == (asset.code, asset.issuer) and b.get("is_authorized", True):
+            return b
+    return None
+
+
+def can_receive(server: Server, account: str, asset: Asset, amount: str) -> bool:
+    """The account exists and its trustline has room for `amount`."""
+    b = _line(server, account, asset)
+    return b is not None and (Decimal(b["limit"]) - Decimal(b["balance"])
+                              - Decimal(b.get("buying_liabilities", "0"))) >= Decimal(amount)
+
+
+def can_spend(server: Server, account: str, asset: Asset, amount: str) -> bool:
+    """The account holds `amount` that is not committed to open offers."""
+    b = _line(server, account, asset)
+    return b is not None and (Decimal(b["balance"])
+                              - Decimal(b.get("selling_liabilities", "0"))) >= Decimal(amount)
 
 
 def build_unsigned(server: Server, source: str, ops: list, passphrase: str = TESTNET) -> TransactionEnvelope:
