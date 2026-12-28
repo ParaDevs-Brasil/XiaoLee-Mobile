@@ -387,3 +387,14 @@ async def test_refund_job_waits_for_the_brand_trustline(db):
     assert (row.status, db.fake.refunds) == ("funded", [])  # not submitted: it would burn the refund
     db.fake.no_receive = set()
     assert await routes.refund_due(db, None, SPONSOR, USD) == 1
+
+
+def test_malformed_sponsor_secret_never_reaches_the_error_text(monkeypatch):
+    """The refund loop logs whatever `_ctx` raises."""
+    bad = SPONSOR.secret[:-1] + ("A" if SPONSOR.secret[-1] != "A" else "B")
+    monkeypatch.setattr(routes, "settings", dataclasses.replace(
+        routes.settings, stellar_escrow_enabled=True, stellar_escrow_sponsor_secret=bad, stellar_network="testnet"))
+    with pytest.raises(ValueError) as e:
+        routes._ctx()
+    assert bad not in str(e.value) and "STELLAR_ESCROW_SPONSOR_SECRET" in str(e.value)
+    assert e.value.__suppress_context__

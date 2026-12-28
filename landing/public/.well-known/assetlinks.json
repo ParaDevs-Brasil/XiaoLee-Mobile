@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.get_login_creds"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "XiaoLee.app",
+      "sha256_cert_fingerprints": [
+        "BF:DA:F3:46:3E:52:D9:BF:F8:61:C6:4A:16:1A:BE:FD:25:22:7C:AD:63:CB:09:D0:18:66:10:8E:7C:5C:61:B3"
+      ]
+    }
+  }
+]

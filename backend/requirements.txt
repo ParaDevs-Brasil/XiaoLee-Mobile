@@ -28,7 +28,7 @@ solders==0.26.0            # PDA derivation + Anchor instruction encoding (ancho
 PyNaCl==1.6.2              # Ed25519 keypair generation for custodial Solana wallets
 
 # ─── Integração Stellar ────────────────────────────────────────────────────────
-stellar-sdk>=10.0.0        # Stellar Python SDK — Horizon, Soroban, SEP-10
+stellar-sdk==17.1.0        # Stellar Python SDK — Horizon, Soroban, SEP-10
 PyJWT>=2.8.0               # JWT para tokens SEP-10
 
 # ─── HTTP / Networking ────────────────────────────────────────────────────────

@@ -53,8 +53,11 @@ def _ctx() -> tuple[Server, Keypair, Asset]:
     if not (settings.stellar_escrow_enabled and settings.stellar_escrow_sponsor_secret
             and settings.stellar_network == "testnet"):
         raise HTTPException(404, "Not Found")
-    return (Server(settings.stellar_horizon_url or HORIZON),
-            Keypair.from_secret(settings.stellar_escrow_sponsor_secret),
+    try:
+        sponsor = Keypair.from_secret(settings.stellar_escrow_sponsor_secret)
+    except ValueError:  # the SDK puts the malformed secret in the error text, and callers log it
+        raise ValueError("STELLAR_ESCROW_SPONSOR_SECRET is invalid") from None
+    return (Server(settings.stellar_horizon_url or HORIZON), sponsor,
             Asset("USDC", settings.stellar_escrow_usdc_issuer))
 
 

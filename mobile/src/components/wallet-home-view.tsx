@@ -1,6 +1,6 @@
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -60,6 +60,8 @@ export interface WalletHomeViewProps {
   onSeeAllReceipts: () => void;
   onSeeActivity: () => void;
   onOpenBreakdown: () => void;
+  /** Stellar card, below the Arc one. Absent when the flag is off. */
+  stellar?: ReactNode;
 }
 
 /** Quantos recebimentos a home mostra antes do "See all". */
@@ -114,6 +116,7 @@ export function WalletHomeView({
   onSeeAllReceipts,
   onSeeActivity,
   onOpenBreakdown,
+  stellar,
 }: WalletHomeViewProps) {
   const colors = useTheme();
   const styles = useStyles();
@@ -215,6 +218,9 @@ export function WalletHomeView({
             ) : null}
 
             {!ARC_NETWORK.isMainnet && !wallet.isMock ? <FaucetButton address={wallet.address} /> : null}
+
+            {/* Another network, another balance: never added to the one above. */}
+            {stellar}
 
             {/* Sem nenhum recebimento o cartão de saldo já faz o convite —
                 uma lista vazia embaixo dele só repetiria a mesma frase. */}
