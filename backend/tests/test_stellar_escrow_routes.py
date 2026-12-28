@@ -199,6 +199,19 @@ async def test_unfunded_cap_per_brand(db):
     assert client.post("/v1/stellar/escrows", json=_body(), headers=h).status_code == 429
 
 
+async def test_daily_cap_for_all_brands(db, monkeypatch):
+    monkeypatch.setattr(routes, "settings", dataclasses.replace(routes.settings, stellar_escrow_max_per_day=2))
+    codes = []
+    for name in ("one", "two", "three"):
+        h = await _login(db, name, Keypair.random().public_key)
+        codes.append(client.post("/v1/stellar/escrows", json=_body(), headers=h).status_code)
+    assert codes == [201, 201, 429] and len(db.fake.created) == 2
+    for row in (await db.execute(select(StellarEscrow))).scalars():
+        row.created_at -= timedelta(days=1, minutes=1)
+    await db.commit()
+    assert client.post("/v1/stellar/escrows", json=_body(), headers=h).status_code == 201
+
+
 async def test_create_reports_network_rejection(db, monkeypatch):
     h = await _login(db, "brand", BRAND)
 
