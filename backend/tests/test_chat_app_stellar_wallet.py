@@ -106,6 +106,28 @@ def test_prompt_and_tools(wallet):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message, wallet_connected, agentic", [
+    ("Qual meu saldo na Stellar e na Arc?", True, True),
+    ("What is my balance on Arc?", True, True),
+    ("Qual o saldo da tesouraria no Arc?", True, False),
+    ("What is the campaign budget balance on Arc?", True, False),
+    ("What is the balance on Arc?", False, False),
+])
+async def test_own_balance_is_not_answered_with_the_treasury(monkeypatch, message, wallet_connected, agentic):
+    async def _agentic(*a, **k):
+        return "agentic"
+
+    async def _reply(**k):
+        return "treasury"
+
+    monkeypatch.setattr(service, "claude_engine", object())
+    monkeypatch.setattr(service, "_execute_agentic", _agentic)
+    monkeypatch.setattr(service.gemini, "generate_reply", _reply)
+    note = f"[System Note: User connected wallet is 0x{'a' * 40} on arc] " if wallet_connected else ""
+    assert (await service.execute(note + message, "u") == "agentic") is agentic
+
+
+@pytest.mark.asyncio
 async def test_balance_reads_only_the_in_app_wallet(wallet, monkeypatch):
     asked = []
 

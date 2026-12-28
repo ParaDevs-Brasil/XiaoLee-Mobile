@@ -1207,6 +1207,11 @@ class OrchestrationService:
         # Intents do agente Arc/Circle desviam ANTES do caminho agêntico: o loop
         # Claude do chat só tem tools Stellar e responderia genérico ("help").
         arc_intent = self._detect_arc_intent(self._clean_text(text))
+        # `check_budget` answers with OUR treasury. A user with a connected wallet who asks for a balance means
+        # their own: the agentic path reads it with arc_get_usdc_balance.
+        if (arc_intent and arc_intent.action == "check_budget" and self._extract_evm_wallet_from_note(text)
+                and not re.search(r"budget|treasury|tesouraria|campanha|campaign|or[çc]amento", text.lower())):
+            arc_intent = None
 
         # 🤖 Agentic path (Claude) — falls back to the Gemini state machine on error.
         if self.claude_engine is not None and arc_intent is None:
