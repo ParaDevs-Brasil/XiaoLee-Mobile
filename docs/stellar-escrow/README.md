@@ -5,6 +5,7 @@ and `backend/server/stellar_escrow_routes.py` (API + refund job).
 Tests: `test_stellar_escrow_unit.py` and `test_stellar_escrow_routes.py` (offline, run in CI),
 `test_stellar_escrow_testnet.py` (real Stellar Testnet, opt-in).
 Threat model draft: [THREAT_MODEL.md](THREAT_MODEL.md).
+Test build of the app: [TEST_BUILD.md](TEST_BUILD.md).
 
 One escrow account per campaign milestone, built only with native Stellar
 features: multisig, a pre-authorized time-bound refund, sponsored reserves and
