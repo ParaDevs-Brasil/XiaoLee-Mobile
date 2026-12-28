@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional
 
@@ -180,6 +180,13 @@ async def create(body: CreateEscrow, authorization: Optional[str] = Header(defau
         StellarEscrow.user_id == user.id, StellarEscrow.status == "created"))).scalar() or 0
     if unfunded >= settings.stellar_escrow_max_unfunded:
         raise HTTPException(429, "fund or wait for your open escrows before creating new ones")
+    # created_at is naive UTC (Base)
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+    today = (await db.execute(select(func.count()).select_from(StellarEscrow).where(
+        StellarEscrow.created_at > since))).scalar() or 0
+    if today >= settings.stellar_escrow_max_per_day:
+        log.warning("stellar escrow: daily cap reached (%d)", today)
+        raise HTTPException(429, "too many new escrows today, try again tomorrow")
 
     try:
         setup = await run_in_threadpool(se.create_escrow, server, sponsor, user.stellar_wallet,

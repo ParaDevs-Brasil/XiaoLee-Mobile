@@ -6,8 +6,8 @@ DMLog, sem agrupamento). Estas rotas dão nome e fronteira a cada conversa
 ("New chat" no navbar cria uma; a mensagem em si continua indo por POST
 /chat, que aceita um session_id opcional — ver chat_compat em app.py).
 
-Resolução de identidade é a mesma do POST /chat: o token Bearer que o
-frontend já manda em toda chamada (ver api.tsx) vira o user_id.
+Same identity rule as POST /chat: only a token issued by the backend opens a history.
+Guests share one account, so they get no saved conversations here.
 
 Rotas:
     GET  /v1/chat/sessions               → lista as sessões do usuário
@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.database import get_db_session
 from database.repository import DatabaseRepository, to_utc_iso
-from server.campaigns_routes import resolve_optional_identity
+from server.campaigns_routes import resolve_verified_identity
 
 router = APIRouter(prefix="/v1/chat", tags=["chat"])
 
@@ -41,8 +41,8 @@ class ChatMessageOut(BaseModel):
     time: str
 
 
-async def _resolve_user_id(db: AsyncSession, authorization: str | None) -> str:
-    return await resolve_optional_identity(db, authorization) or "web_anonymous"
+async def _resolve_user_id(db: AsyncSession, authorization: str | None) -> str | None:
+    return await resolve_verified_identity(db, authorization)
 
 
 def _serialize_session(chat_session) -> ChatSessionOut:
@@ -60,7 +60,10 @@ async def list_sessions(
     db: AsyncSession = Depends(get_db_session),
 ):
     repo = DatabaseRepository(db)
-    user = await repo.get_or_create_user("web", await _resolve_user_id(db, authorization))
+    user_id = await _resolve_user_id(db, authorization)
+    if user_id is None:
+        return []
+    user = await repo.get_or_create_user("web", user_id)
     sessions = await repo.list_chat_sessions(user.id)
     return [_serialize_session(s) for s in sessions]
 
@@ -71,7 +74,7 @@ async def create_session(
     db: AsyncSession = Depends(get_db_session),
 ):
     repo = DatabaseRepository(db)
-    user = await repo.get_or_create_user("web", await _resolve_user_id(db, authorization))
+    user = await repo.get_or_create_user("web", await _resolve_user_id(db, authorization) or "web_anonymous")
     chat_session = await repo.create_chat_session(user.id)
     await db.commit()
     return _serialize_session(chat_session)
@@ -84,9 +87,12 @@ async def get_session_messages(
     db: AsyncSession = Depends(get_db_session),
 ):
     repo = DatabaseRepository(db)
-    user = await repo.get_or_create_user("web", await _resolve_user_id(db, authorization))
+    user_id = await _resolve_user_id(db, authorization)
+    if user_id is None:
+        raise HTTPException(status_code=404, detail="chat session not found")
+    user = await repo.get_or_create_user("web", user_id)
     chat_session = await repo.get_chat_session(session_id, user.id)
     if not chat_session:
         raise HTTPException(status_code=404, detail="chat session not found")
-    messages = await repo.get_session_messages(session_id)
+    messages = await repo.get_session_messages(session_id, user.id)
     return [ChatMessageOut(**m) for m in messages]

@@ -6,20 +6,26 @@ mandar mensagem via /chat com session_id, e reler o histórico daquela sessão.
 from __future__ import annotations
 
 import importlib
+from datetime import datetime, timedelta
 
 import pytest
+import pytest_asyncio
 from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock
 
 app_module = importlib.import_module("server.app")
+from database.models import WebSession
 from server.schemas import IntentResponse, OrchestrationResponse
 
 
-AUTH = {"Authorization": "Bearer chat-sessions-test-user"}
+AUTH = {"Authorization": "Bearer privy_session_chat"}
 
 
-@pytest.fixture(autouse=True)
-def _client(isolated_app_db):
+@pytest_asyncio.fixture(autouse=True)
+async def _client(isolated_app_db):
+    isolated_app_db.add(WebSession(session_id="privy_session_chat", twitter_user_id="privy_chat",
+                                  expires_at=datetime.utcnow() + timedelta(days=1)))
+    await isolated_app_db.commit()
     app_module.request_hits.clear()
     global client
     client = TestClient(app_module.app)

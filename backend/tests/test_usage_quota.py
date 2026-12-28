@@ -4,13 +4,15 @@ test_usage_quota.py — cota diária do plano grátis + disjuntor global + ident
 from __future__ import annotations
 
 import importlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from fastapi.testclient import TestClient
 
+from database.models import WebSession
 from server import usage_quota as uq
 from server.settings import settings
 
@@ -86,11 +88,14 @@ def test_ip_vem_do_proxy_confiavel_nao_do_inicio_da_lista(cfg):
 
 
 # --- integração: /chat ----------------------------------------------------------------------------
-AUTH = {"Authorization": "Bearer chat-sessions-test-user"}
+AUTH = {"Authorization": "Bearer privy_session_chat"}
 
 
-@pytest.fixture
-def chat(isolated_app_db, cfg, monkeypatch):
+@pytest_asyncio.fixture
+async def chat(isolated_app_db, cfg, monkeypatch):
+    isolated_app_db.add(WebSession(session_id="privy_session_chat", twitter_user_id="privy_chat",
+                                  expires_at=datetime.utcnow() + timedelta(days=1)))
+    await isolated_app_db.commit()
     app_module.request_hits.clear()
     cfg(llm_global_daily_messages=0)
     cfg(trusted_proxy_hops=1)
