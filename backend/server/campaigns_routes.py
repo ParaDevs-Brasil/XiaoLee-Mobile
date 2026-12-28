@@ -308,6 +308,8 @@ async def resolve_twitter_identity(
     twitter_user_id (`firebase_<sub>`), só o `WebSession` abaixo faz essa ponte.
     """
     token = _get_user_id_from_token(authorization)
+    if token.startswith("google_session_"):  # issued by a removed route that did not prove who was signing in
+        raise HTTPException(status_code=401, detail="Authorization expired")
     now = datetime.now(timezone.utc)
     twitter_user_id = token
     twitter_handle = token
@@ -647,34 +649,6 @@ async def get_user(
 
 
 # ---------------------------------------------------------------------------
-# Non-custodial wallet save
-# ---------------------------------------------------------------------------
-
-@router.post("/user/{user_id}/wallet")
-async def save_user_wallet(user_id: str, payload: dict, db: AsyncSession = Depends(get_db_session)):
-    """Save a user-generated non-custodial wallet address. Private key never touches the server."""
-    address = (payload.get("address") or "").strip()
-    if not address:
-        raise HTTPException(status_code=400, detail="address is required")
-
-    user_stmt = select(User).where(User.twitter_user_id == user_id)
-    user_res = await db.execute(user_stmt)
-    user = user_res.scalars().first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    wallet_stmt = select(Wallet).where(Wallet.user_id == user.id)
-    wallet_res = await db.execute(wallet_stmt)
-    existing = wallet_res.scalars().first()
-    if existing:
-        return {"address": existing.address, "created": False}
-
-    db.add(Wallet(user_id=user.id, address=address, private_key_encrypted="user_managed"))
-    await db.commit()
-    return {"address": address, "created": True}
-
-
-# ---------------------------------------------------------------------------
 # Perfil do onboarding
 # ---------------------------------------------------------------------------
 
@@ -745,58 +719,6 @@ async def update_my_profile(
         user.interest_profile = json.dumps(list(dict.fromkeys(interests)))
     await db.commit()
     return await _profile_out(db, user)
-
-
-# ---------------------------------------------------------------------------
-# Google / Web3Auth login
-# ---------------------------------------------------------------------------
-
-@router.post("/auth/google/login")
-async def google_web3auth_login(payload: dict, db: AsyncSession = Depends(get_db_session)):
-    """Register/login a user authenticated via Web3Auth (Google). Receives Solana public address only."""
-    address = (payload.get("address") or "").strip()
-    email = (payload.get("email") or "").strip()
-    name = (payload.get("name") or "").strip()
-    if not address:
-        raise HTTPException(status_code=400, detail="address is required")
-
-    twitter_user_id = f"google_{address[:20]}"
-    handle = name or (email.split("@")[0] if email else f"google_{address[:8]}")
-
-    user_stmt = select(User).where(User.twitter_user_id == twitter_user_id)
-    user_res = await db.execute(user_stmt)
-    user = user_res.scalars().first()
-
-    if not user:
-        # Check if wallet already registered under a different user_id
-        wallet_stmt = select(Wallet).where(Wallet.address == address)
-        wallet_res = await db.execute(wallet_stmt)
-        existing_wallet = wallet_res.scalars().first()
-        if existing_wallet:
-            user_stmt2 = select(User).where(User.id == existing_wallet.user_id)
-            user = (await db.execute(user_stmt2)).scalars().first()
-
-    if not user:
-        user = User(twitter_user_id=twitter_user_id, twitter_handle=handle)
-        db.add(user)
-        await db.flush()
-
-    # Save wallet if not yet saved
-    wallet_check = (await db.execute(select(Wallet).where(Wallet.user_id == user.id))).scalars().first()
-    if not wallet_check:
-        db.add(Wallet(user_id=user.id, address=address, private_key_encrypted="web3auth_managed"))
-
-    session_id = f"google_session_{uuid.uuid4().hex}"
-    expires_at = datetime.utcnow() + timedelta(days=30)
-    db.add(WebSession(session_id=session_id, twitter_user_id=user.twitter_user_id, expires_at=expires_at))
-    await db.commit()
-
-    return {
-        "session_id": session_id,
-        "twitter_user_id": user.twitter_user_id,
-        "username": handle,
-        "address": address,
-    }
 
 
 # ---------------------------------------------------------------------------

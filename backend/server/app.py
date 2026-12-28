@@ -271,8 +271,8 @@ async def _enforce_rate_limit_async(key: str) -> None:
 
 
 def _validate_x_signature(raw_body: bytes, provided_signature: str | None):
-    if not settings.x_webhook_secret:
-        return
+    if not settings.x_webhook_secret:  # without a secret anyone could write as any user
+        raise HTTPException(status_code=401, detail="X webhook is not configured")
     if not provided_signature:
         raise HTTPException(status_code=401, detail="Missing X signature")
 
@@ -287,8 +287,8 @@ def _validate_x_signature(raw_body: bytes, provided_signature: str | None):
 
 
 def _validate_telegram_secret(provided_secret: str | None):
-    if not settings.telegram_webhook_secret:
-        return
+    if not settings.telegram_webhook_secret:  # without a secret anyone could write as any user
+        raise HTTPException(status_code=401, detail="Telegram webhook is not configured")
     if not provided_secret:
         raise HTTPException(status_code=401, detail="Missing Telegram webhook secret")
     if not hmac.compare_digest(settings.telegram_webhook_secret, provided_secret):
