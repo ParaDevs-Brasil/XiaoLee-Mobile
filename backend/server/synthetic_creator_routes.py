@@ -39,7 +39,7 @@ from database import database as _dbmod
 from database.database import get_db_session
 from database.models import ArcTransfer, CreatorPreview, CreatorVideo, SyntheticCreator
 from database.repository import to_utc_iso
-from server import media_storage, synthetic_creators as sc
+from server import media_storage, synthetic_creators as sc, usage_quota
 from server.campaigns_routes import _resolve_user
 from server.settings import settings
 
@@ -392,6 +392,7 @@ async def script(body: ScriptIn, authorization: Optional[str] = Header(default=N
     c = await _owned_creator(db, user.id, body.creator_id)
     if not settings.anthropic_api_key:
         raise HTTPException(503, "Xiaolee can't write scripts right now. Write it yourself.")
+    await usage_quota.require_ai_action(db, user.id, "script", settings.ai_daily_scripts)
     try:
         text = await sc.write_script(body.topic, body.duration_s, c.name)
     except Exception as exc:

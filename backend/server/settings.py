@@ -134,6 +134,11 @@ class Settings:
     llm_global_daily_messages: int = int(os.getenv("LLM_GLOBAL_DAILY_MESSAGES", "0"))  # disjuntor global
     # Quantos proxies confiáveis ficam na frente (Railway = 1): o IP do cliente é o N-ésimo de trás
     # para frente em X-Forwarded-For (o início da lista é forjável). 0 = usa o IP da conexão.
+    # Ações de IA fora do chat, por usuário e por dia (UTC); 0 = sem limite. Também contam no disjuntor global acima.
+    ai_daily_scripts: int = int(os.getenv("AI_DAILY_SCRIPTS", "20"))
+    ai_daily_format_ideas: int = int(os.getenv("AI_DAILY_FORMAT_IDEAS", "20"))
+    ai_daily_transcriptions: int = int(os.getenv("AI_DAILY_TRANSCRIPTIONS", "20"))
+    ai_daily_clip_runs: int = int(os.getenv("AI_DAILY_CLIP_RUNS", "20"))
     trusted_proxy_hops: int = int(os.getenv("TRUSTED_PROXY_HOPS", "1"))
     cors_allowed_origins: list[str] = None
     cors_allowed_origin_regex: str = ""
