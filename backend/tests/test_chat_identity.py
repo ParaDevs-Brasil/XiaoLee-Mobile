@@ -1,8 +1,8 @@
 """
-test_chat_identity.py — o chat resolve o Bearer pela sessão (`resolve_optional_identity`).
+test_chat_identity.py — o chat resolve o Bearer pela sessão (`resolve_verified_identity`).
 
-Regra que estes testes travam: uma sessão de login e o twitter_user_id dela são
-a MESMA pessoa no chat — antes o histórico ficava preso ao id da sessão.
+The history belongs to the person, not to the session id, and only a real session opens it:
+the twitter_user_id used as the bearer is not proof of identity.
 """
 from __future__ import annotations
 
@@ -54,15 +54,16 @@ async def _user(db, name: str) -> User | None:
 
 
 class TestChatIdentityFromSession:
-    """`/v1/chat/sessions` — a sessão de login e o twitter_user_id são a mesma pessoa."""
+    """`/v1/chat/sessions` — only a session issued by the backend opens the history."""
 
     @pytest.mark.asyncio
-    async def test_session_bearer_and_user_id_bearer_share_history(self, db):
+    async def test_user_id_as_bearer_does_not_open_the_history(self, db):
         h = await _login(db, "a")
         created = client.post("/v1/chat/sessions", headers=h).json()
         by_user_id = client.get("/v1/chat/sessions", headers={"Authorization": "Bearer privy_a"}).json()
         by_session = client.get("/v1/chat/sessions", headers=h).json()
-        assert [s["id"] for s in by_user_id] == [s["id"] for s in by_session] == [created["id"]]
+        assert [s["id"] for s in by_session] == [created["id"]]
+        assert by_user_id == []
         users = (await db.execute(select(User))).scalars().all()
         assert [u.twitter_user_id for u in users] == ["privy_a"]  # sem usuário-fantasma "privy_session_a"
 

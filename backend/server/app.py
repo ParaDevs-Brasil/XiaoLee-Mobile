@@ -42,7 +42,6 @@ from server.rate_limiter import get_rate_limiter, reset_rate_limiter
 from server.webhooks.helius_routes import router as helius_router
 from server.caller_trust import app_stellar_wallet, unverified_caller
 from server.campaigns_routes import (
-    resolve_optional_identity,
     resolve_twitter_identity,
     resolve_verified_identity,
     router as campaigns_router,
@@ -429,6 +428,9 @@ async def metrics():
 _SYSTEM_NOTE_RE = re.compile(r"\[System Note:[^\]]+\]\s*")
 
 
+GUEST_USER_ID = "web_anonymous"
+
+
 async def _process_inbound(
     platform: str,
     user_id: str,
@@ -446,7 +448,9 @@ async def _process_inbound(
     # idas e vindas — campo por campo — antes de confirmar. Com janela de 10
     # mensagens, as primeiras respostas (título, tipo) saíam do histórico
     # antes da hora de criar, e o modelo perguntava tudo de novo.
-    history = await repo.get_user_history(user.id, limit=30, session_id=session_id)
+    # Guests share one account, so without a session there is no history that is theirs.
+    history = ([] if session_id is None and unverified_caller.get()
+               else await repo.get_user_history(user.id, limit=30, session_id=session_id))
     # `text` pode trazer um `[System Note: ...]` de contexto (wallet conectada,
     # etc.) prefixado por /chat — o orchestrator precisa dele, mas a mensagem
     # gravada é o que a pessoa releria depois (histórico salvo, troca de tela),
@@ -469,7 +473,7 @@ async def _process_inbound(
         reply = usage_quota.exceeded_message(decision)
         await repo.log_dm(user.id, platform, reply, message_type="bot", session_id=session_id)
         if session_id:
-            await repo.touch_chat_session(int(session_id))
+            await repo.touch_chat_session(int(session_id), user.id)
         await db.commit()
         return OrchestrationResponse(
             platform=platform, user_id=user_id,
@@ -481,7 +485,7 @@ async def _process_inbound(
 
     await repo.log_dm(user.id, platform, result["reply_text"], message_type="bot", session_id=session_id)
     if session_id:
-        await repo.touch_chat_session(int(session_id))
+        await repo.touch_chat_session(int(session_id), user.id)
     await db.commit()
 
     return OrchestrationResponse(
@@ -497,14 +501,14 @@ async def _process_inbound(
 async def inbound_message(payload: InboundMessage, request: Request, db: AsyncSession = Depends(get_db_session)):
     _enforce_rate_limit(f"inbound:{payload.platform}:{payload.user_id}")
     # Endpoint aberto: `platform`/`user_id` vêm do corpo, não provam identidade.
+    # Runs as a guest: the id in the body never reads or writes that account.
     unverified_caller.set(True)
 
     return await _process_inbound(
         platform=payload.platform,
-        user_id=payload.user_id,
+        user_id=GUEST_USER_ID,
         text=payload.text,
         db=db,
-        metadata=payload.metadata,
         quota=usage_quota.subject_for_ip(usage_quota.client_ip(request)),
     )
 
@@ -591,26 +595,25 @@ async def chat_compat(
     if stellar_wallet:
         text = f"[System Note: Stellar wallet {stellar_wallet}] {text}"
 
-    # Só um token que o backend emitiu libera as tools de dinheiro; o Bearer
-    # legado (id/endereço como token) segue valendo para histórico, não para isso.
-    verified_id = await resolve_verified_identity(db, authorization)
-    unverified_caller.set(verified_id is None)
+    # Only a token issued by the backend proves who is calling. Anything else (no token, an id used
+    # as the token, `user_id` in the body) is a guest: guest history, and the quota of the IP.
+    authed_id = await resolve_verified_identity(db, authorization)
+    unverified_caller.set(authed_id is None)
     if settings.stellar_escrow_enabled:  # the app sends platform "web" and is the only client of /chat today
-        app_stellar_wallet.set(verified_id and await db.scalar(
+        app_stellar_wallet.set(authed_id and await db.scalar(
             select(StellarWallet.account).join(User, User.id == StellarWallet.user_id)
-            .where(User.twitter_user_id == verified_id)) or "")
-    authed_id = await resolve_optional_identity(db, authorization)
-    user_id = authed_id or str(payload.get("user_id", "web_anonymous"))
+            .where(User.twitter_user_id == authed_id)) or "")
+    user_id = authed_id or GUEST_USER_ID
     platform = str(payload.get("platform", "web"))
     quota = (usage_quota.Subject(f"u:auth:{authed_id}", settings.free_daily_messages, "user") if authed_id
              else usage_quota.subject_for_ip(usage_quota.client_ip(request)))
 
-    _enforce_rate_limit(f"chat:{platform}:{user_id}")
+    _enforce_rate_limit(f"chat:{platform}:{authed_id or usage_quota.client_ip(request)}")
 
     repo = DatabaseRepository(db)
+    user = await repo.get_or_create_user(platform, user_id)
     chat_session_id = payload.get("session_id")
     if not chat_session_id:
-        user = await repo.get_or_create_user(platform, user_id)
         chat_session = await repo.create_chat_session(user.id, title=title)
         await db.commit()
         chat_session_id = chat_session.id
@@ -620,9 +623,9 @@ async def chat_compat(
         # agora. Sem isto toda sessão aberta pelo botão fica "New chat" para
         # sempre, porque o ramo acima (que titula) só roda quando o cliente
         # NÃO manda session_id — e o botão sempre manda.
-        existing_messages = await repo.get_session_messages(int(chat_session_id))
+        existing_messages = await repo.get_session_messages(int(chat_session_id), user.id)
         if not existing_messages:
-            await repo.rename_chat_session(int(chat_session_id), title)
+            await repo.rename_chat_session(int(chat_session_id), user.id, title)
             await db.commit()
 
     result = await _process_inbound(

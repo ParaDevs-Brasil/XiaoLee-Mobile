@@ -115,10 +115,8 @@ class DatabaseRepository:
         result = await self.session.execute(stmt)
         return result.scalars().first()
 
-    async def touch_chat_session(self, session_id: int) -> None:
-        stmt = select(ChatSession).where(ChatSession.id == session_id)
-        result = await self.session.execute(stmt)
-        chat_session = result.scalars().first()
+    async def touch_chat_session(self, session_id: int, user_id: int) -> None:
+        chat_session = await self.get_chat_session(session_id, user_id)
         if not chat_session:
             return
         # Naive UTC, não `datetime.now(timezone.utc)`: `Base.updated_at` é
@@ -130,19 +128,18 @@ class DatabaseRepository:
         chat_session.updated_at = datetime.utcnow()
         await self.session.flush()
 
-    async def rename_chat_session(self, session_id: int, title: str) -> None:
-        stmt = select(ChatSession).where(ChatSession.id == session_id)
-        result = await self.session.execute(stmt)
-        chat_session = result.scalars().first()
+    async def rename_chat_session(self, session_id: int, user_id: int, title: str) -> None:
+        chat_session = await self.get_chat_session(session_id, user_id)
         if not chat_session:
             return
         chat_session.title = title
         await self.session.flush()
 
-    async def get_session_messages(self, session_id: int) -> list[dict]:
+    async def get_session_messages(self, session_id: int, user_id: int) -> list[dict]:
+        # The session id comes from the client: only the owner's messages belong to the conversation.
         stmt = (
             select(DMLog)
-            .where(DMLog.session_id == str(session_id))
+            .where(DMLog.session_id == str(session_id), DMLog.user_id == user_id)
             .order_by(DMLog.id.asc())
         )
         result = await self.session.execute(stmt)
