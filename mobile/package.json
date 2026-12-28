@@ -14,6 +14,7 @@
     "@react-native-firebase/app": "^25.1.0",
     "@react-native-firebase/messaging": "^25.1.0",
     "@scure/base": "^2.3.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "@tanstack/react-query": "^5.101.4",
     "buffer": "^6.0.3",
     "expo": "~57.0.26",
@@ -81,7 +82,7 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "test": "node --experimental-strip-types src/lib/auth-state.test.ts && node --experimental-strip-types src/lib/avatar-animation.test.ts && node --experimental-strip-types src/lib/format.test.ts && node --experimental-strip-types src/lib/sse.test.ts && node --experimental-strip-types src/lib/media.test.ts && node --experimental-strip-types src/lib/clips.test.ts && node --experimental-strip-types src/lib/welcome-copy.test.ts && node --experimental-strip-types src/lib/share-profile.test.ts && node --experimental-strip-types src/lib/creator-wallet.test.ts && node --experimental-strip-types src/lib/creator-report.test.ts && node --experimental-strip-types src/lib/report-ideas.test.ts && node --experimental-strip-types src/lib/theme-preference.test.ts && node --experimental-strip-types src/lib/chat-cards.test.ts && node --experimental-strip-types src/lib/voice-filters.test.ts && node --experimental-strip-types src/lib/arc-swap-request.test.ts && node --experimental-strip-types src/lib/post-text.test.ts && node --experimental-strip-types src/lib/post-images.test.ts && node --experimental-strip-types src/lib/creators-core.test.ts && node --experimental-strip-types src/lib/onoff-burn.test.ts",
+    "test": "node --experimental-strip-types src/lib/auth-state.test.ts && node --experimental-strip-types src/lib/avatar-animation.test.ts && node --experimental-strip-types src/lib/format.test.ts && node --experimental-strip-types src/lib/sse.test.ts && node --experimental-strip-types src/lib/media.test.ts && node --experimental-strip-types src/lib/clips.test.ts && node --experimental-strip-types src/lib/welcome-copy.test.ts && node --experimental-strip-types src/lib/share-profile.test.ts && node --experimental-strip-types src/lib/creator-wallet.test.ts && node --experimental-strip-types src/lib/creator-report.test.ts && node --experimental-strip-types src/lib/report-ideas.test.ts && node --experimental-strip-types src/lib/theme-preference.test.ts && node --experimental-strip-types src/lib/chat-cards.test.ts && node --experimental-strip-types src/lib/voice-filters.test.ts && node --experimental-strip-types src/lib/arc-swap-request.test.ts && node --experimental-strip-types src/lib/post-text.test.ts && node --experimental-strip-types src/lib/post-images.test.ts && node --experimental-strip-types src/lib/creators-core.test.ts && node --experimental-strip-types src/lib/onoff-burn.test.ts && node --experimental-strip-types src/lib/stellar/tx.test.ts && node --experimental-strip-types src/lib/stellar/key-store.test.ts && node --experimental-strip-types src/lib/stellar/flow.test.ts",
     "build:dev:android": "eas build --profile development --platform android",
     "build:dev:ios": "eas build --profile development --platform ios"
   },

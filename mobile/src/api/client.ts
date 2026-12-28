@@ -11,12 +11,15 @@ import { clearSession, getSessionToken } from '@/lib/session';
 export class ApiError extends Error {
   readonly status: number | null;
   readonly isNetworkError: boolean;
+  /** Stable backend code (`detail.error`), when the route sends one: the message may change, the code does not. */
+  readonly code: string | null;
 
-  constructor(message: string, status: number | null, isNetworkError: boolean) {
+  constructor(message: string, status: number | null, isNetworkError: boolean, code: string | null = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.isNetworkError = isNetworkError;
+    this.code = code;
   }
 }
 
@@ -47,6 +50,11 @@ function messageFromBody(body: unknown): string | null {
 
   const message = (body as { message?: unknown }).message;
   return typeof message === 'string' ? message : null;
+}
+
+function codeFromBody(body: unknown): string | null {
+  const code = (body as { detail?: { error?: unknown } | null } | null)?.detail?.error;
+  return typeof code === 'string' ? code : null;
 }
 
 export interface RequestOptions extends Omit<RequestInit, 'body'> {
@@ -131,7 +139,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     // volta para a tela de login em vez de ficar falhando em silêncio.
     if (response.status === 401 && sentStoredSession) void clearSession();
     const detail = messageFromBody(body) ?? raw.slice(0, 200);
-    throw new ApiError(detail || `HTTP ${response.status}`, response.status, false);
+    throw new ApiError(detail || `HTTP ${response.status}`, response.status, false, codeFromBody(body));
   }
 
   return body as T;
