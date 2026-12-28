@@ -295,6 +295,8 @@ class Settings:
     # Escrows criados e ainda não depositados por marca: cada um prende ~3 XLM de reserva da Xiaolee.
     stellar_escrow_max_unfunded: int = int(os.getenv("STELLAR_ESCROW_MAX_UNFUNDED", "3"))
     stellar_escrow_refund_check_s: int = max(10, int(os.getenv("STELLAR_ESCROW_REFUND_CHECK_S", "60")))
+    # Stellar wallet (server/stellar_wallet_routes.py): global cap of sponsored accounts per 24 h; 0 = none.
+    stellar_wallet_max_setups_per_day: int = int(os.getenv("STELLAR_WALLET_MAX_SETUPS_PER_DAY", "50"))
 
     # Headers CORS permitidos.
     cors_allowed_headers: list[str] = None

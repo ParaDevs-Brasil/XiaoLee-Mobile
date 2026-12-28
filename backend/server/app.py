@@ -64,7 +64,7 @@ from server.social_routes import router as social_router
 from server.synthetic_creator_routes import router as synthetic_creator_router
 from server.onoff_routes import router as onoff_router
 from server.traction_routes import router as traction_router
-from server import stellar_escrow_routes
+from server import stellar_escrow_routes, stellar_wallet_routes
 
 
 @asynccontextmanager
@@ -225,6 +225,7 @@ app.include_router(synthetic_creator_router)
 app.include_router(onoff_router)
 app.include_router(traction_router)
 app.include_router(stellar_escrow_routes.router)
+app.include_router(stellar_wallet_routes.router)
 
 request_hits: Dict[str, Deque[datetime]] = defaultdict(deque)
 

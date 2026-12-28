@@ -572,3 +572,19 @@ class StellarEscrow(Base):
     setup_tx_hashes: Mapped[str] = mapped_column(Text)                              # "hashA,hashB"
     fund_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     close_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+
+class StellarWallet(Base):
+    """The user's non-custodial Stellar wallet (Instawards D2, server/stellar_wallet_routes.py).
+    `account` mirrors `users.stellar_wallet`, which is not unique: the UNIQUE here is what stops two users
+    from linking the same key. The backup is encrypted on the device; Xiaolee has no way to open it."""
+    __tablename__ = 'stellar_wallets'
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    account: Mapped[str] = mapped_column(String(56), unique=True)
+    setup_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)  # last sponsor signature
+    setup_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # only once the result is confirmed
+    ciphertext: Mapped[Optional[str]] = mapped_column(String(96), nullable=True)     # base64 de 72 bytes
+    nonce: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)          # base64 de 24 bytes
+    salt: Mapped[Optional[str]] = mapped_column(String(44), nullable=True)           # base64 de 32 bytes
+    credential_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)        # base64url
