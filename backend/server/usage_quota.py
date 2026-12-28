@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -101,6 +101,15 @@ async def consume(db: AsyncSession, subject: Subject) -> Decision:
         LOG.exception("[quota] counter failed; allowing message")
         await db.rollback()
     return Decision(True, subject.scope, subject.limit, 0, reset_at)
+
+
+async def require_ai_action(db: AsyncSession, user_id: int, action: str, limit: int) -> None:
+    """429 se o usuário já gastou as ações de IA deste tipo hoje. Chamar logo antes do gasto, depois das validações."""
+    d = await consume(db, Subject(f"ai:{action}:{user_id}", limit, "user"))
+    if d.scope == "global" and not d.allowed:
+        raise HTTPException(429, "Xiaolee is at capacity today. Please try again tomorrow.")
+    if not d.allowed:
+        raise HTTPException(429, f"You've reached today's limit of {d.limit} for this. Please try again tomorrow.")
 
 
 def exceeded_message(d: Decision) -> str:

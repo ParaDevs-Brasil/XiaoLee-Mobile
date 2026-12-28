@@ -44,7 +44,7 @@ from database import database as _dbmod
 from database.database import get_db_session
 from database.models import MediaAsset, MediaClip, MediaGlossary, MediaTranscript, User
 from database.repository import to_utc_iso
-from server import clipper, format_advisor, media_storage
+from server import clipper, format_advisor, media_storage, usage_quota
 from server.campaigns_routes import _resolve_user
 from server.settings import settings
 
@@ -296,6 +296,8 @@ async def complete_upload(
     if size != asset.size_bytes:
         raise HTTPException(409, "uploaded size does not match declared size")
 
+    await usage_quota.require_ai_action(db, asset.user_id, "transcription", settings.ai_daily_transcriptions)
+
     # Troca de estado atômica: dois /complete simultâneos passavam ambos pela checagem acima e disparavam dois
     # jobs. Só um UPDATE condicional "ganha"; o outro recebe 409.
     claimed = await db.execute(
@@ -455,7 +457,11 @@ async def format_suggestions(
     # Fecha a transação antes da IA (até 60 s): a conexão volta ao pool em vez de ficar presa esperando o modelo.
     await db.commit()
     try:
-        picks = await format_advisor.suggest_formats(profile, samples, lang)
+        picks = await format_advisor.suggest_formats(
+            profile, samples, lang,
+            before_call=lambda: usage_quota.require_ai_action(db, user.id, "format-ideas", settings.ai_daily_format_ideas))
+    except HTTPException:  # cota do dia
+        raise
     except clipper.ProviderUnavailable as exc:
         raise _unavailable(exc)
     except Exception:
@@ -975,6 +981,7 @@ async def create_clips(
         if not segments:
             raise HTTPException(422, "transcript is empty (no speech detected)")
 
+        await usage_quota.require_ai_action(db, asset.user_id, "clips", settings.ai_daily_clip_runs)
         try:
             # ponytail: seleção síncrona (~5-20 s) para a resposta já trazer os títulos; se o app
             # passar a estourar timeout, mover para background com um status em MediaAsset.

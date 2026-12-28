@@ -157,9 +157,10 @@ def _cache_key(prompt: str, lang: str) -> str:
     return hashlib.sha256(f"{lang}\n{prompt}".encode()).hexdigest()
 
 
-async def suggest_formats(profile: dict, samples: list[dict], lang: str = "en") -> list[FormatSuggestion]:
+async def suggest_formats(profile: dict, samples: list[dict], lang: str = "en", before_call=None) -> list[FormatSuggestion]:
     """Mesmo contexto (perfil + vídeos + idioma) = mesma resposta, sem nova chamada ao modelo: o app pede
     de novo a cada visita à tela de Clips. Contexto mudou (novo vídeo, perfil editado) = nova chamada.
+    `before_call` (async) roda só quando o modelo vai mesmo ser chamado: é onde a rota cobra a cota.
     Levanta clipper.ProviderUnavailable (rota → 503) ou NoSuggestions (rota → 502)."""
     lang = lang if lang in LANGS else "en"
     prompt = build_prompt(profile, samples)
@@ -167,6 +168,8 @@ async def suggest_formats(profile: dict, samples: list[dict], lang: str = "en") 
     if key in _cache:
         _cache.move_to_end(key)
         return _cache[key]
+    if before_call:
+        await before_call()
     out = await clipper._call_tool(_system(lang), _FORMAT_TOOL, prompt, 1200)
     picks = validate_suggestions(out.get("suggestions"))
     log.info("format_advisor: modelo propôs %d, %d válidas", len(out.get("suggestions") or []), len(picks))
