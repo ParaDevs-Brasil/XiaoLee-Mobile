@@ -10,6 +10,13 @@ import { useWallet } from '@/hooks/use-wallet';
 import { getSession } from '@/lib/session';
 import { usePrivyWallet } from '@/lib/wallet';
 
+/** `require`, not `import`: with the flag off, the Stellar SDK is never evaluated. */
+const StellarSection =
+  process.env.EXPO_PUBLIC_STELLAR_ENABLED === 'true'
+    ? (require('@/components/stellar-wallet-section') as typeof import('@/components/stellar-wallet-section'))
+        .StellarWalletSection
+    : null;
+
 /**
  * Tela de Wallet — a carteira do creator na Arc, destino da primeira linha do
  * `ProfileMenu`. Esta rota só junta as fontes (Privy, sessão, backend); o que
@@ -37,7 +44,7 @@ export default function WalletScreen() {
 
 function WalletHome({ address, addressLoading }: { address: string | undefined; addressLoading: boolean }) {
   const router = useRouter();
-  const { hasSession } = useSession();
+  const { session, hasSession } = useSession();
   const { isConnected, disconnect } = usePrivyWallet();
   const wallet = useCreatorWallet(address, addressLoading);
   const rewards = useBackendData(fetchRewards);
@@ -53,6 +60,7 @@ function WalletHome({ address, addressLoading }: { address: string | undefined; 
         onSeeAllReceipts={() => router.push('/wallet/receipts')}
         onSeeActivity={() => router.push('/wallet/activity')}
         onOpenBreakdown={() => router.push('/wallet/breakdown')}
+        stellar={StellarSection && session ? <StellarSection key={session.sessionId} /> : null}
       />
     </ScreenShell>
   );
