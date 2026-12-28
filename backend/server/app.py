@@ -19,7 +19,9 @@ from fastapi.responses import Response
 from database import init_db
 from database.database import create_tables
 from database.database import get_db_session
+from database.models import StellarWallet, User
 from database.repository import DatabaseRepository
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 
@@ -38,7 +40,7 @@ from server.schemas import InboundMessage, IntentResponse, OrchestrationResponse
 from server.settings import settings
 from server.rate_limiter import get_rate_limiter, reset_rate_limiter
 from server.webhooks.helius_routes import router as helius_router
-from server.caller_trust import unverified_caller
+from server.caller_trust import app_stellar_wallet, unverified_caller
 from server.campaigns_routes import (
     resolve_optional_identity,
     resolve_twitter_identity,
@@ -591,7 +593,12 @@ async def chat_compat(
 
     # Só um token que o backend emitiu libera as tools de dinheiro; o Bearer
     # legado (id/endereço como token) segue valendo para histórico, não para isso.
-    unverified_caller.set(await resolve_verified_identity(db, authorization) is None)
+    verified_id = await resolve_verified_identity(db, authorization)
+    unverified_caller.set(verified_id is None)
+    if settings.stellar_escrow_enabled:  # the app sends platform "web" and is the only client of /chat today
+        app_stellar_wallet.set(verified_id and await db.scalar(
+            select(StellarWallet.account).join(User, User.id == StellarWallet.user_id)
+            .where(User.twitter_user_id == verified_id)) or "")
     authed_id = await resolve_optional_identity(db, authorization)
     user_id = authed_id or str(payload.get("user_id", "web_anonymous"))
     platform = str(payload.get("platform", "web"))

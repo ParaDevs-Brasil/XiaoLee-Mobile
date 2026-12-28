@@ -44,6 +44,14 @@
       "android": {
         "buildType": "apk"
       }
+    },
+    "stellar-testnet-apk": {
+      "extends": "production-apk",
+      "autoIncrement": false,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api-production-c352c8e2.up.railway.app",
+        "EXPO_PUBLIC_STELLAR_ENABLED": "true"
+      }
     }
   },
   "submit": {

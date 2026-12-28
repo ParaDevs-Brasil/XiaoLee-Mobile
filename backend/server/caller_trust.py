@@ -12,3 +12,7 @@ isso o padrão é `False` e só o HTTP aberto liga a marca.
 from contextvars import ContextVar
 
 unverified_caller: ContextVar[bool] = ContextVar("unverified_caller", default=False)
+
+# Stellar wallet created in the app, read from the DB for the verified session, never from the request.
+# None = feature off, or a bot channel (the chat stays as it was); "" = the user has no wallet yet.
+app_stellar_wallet: ContextVar[str | None] = ContextVar("app_stellar_wallet", default=None)

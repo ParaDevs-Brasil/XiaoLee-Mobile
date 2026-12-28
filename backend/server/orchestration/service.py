@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, Optional
 
 from server.arc_swap import ARC_SWAP_TOKENS, validate_arc_swap
-from server.caller_trust import unverified_caller
+from server.caller_trust import app_stellar_wallet, unverified_caller
 from server.campaign_match import rank_for_interests
 from server.chat_language import conversation_language, language_rule
 from server.integrations import marketplace_client
@@ -420,6 +420,30 @@ class OrchestrationService:
             "wallet compatível (MetaMask, Rabby, Phantom, Freighter). Não empurre a Freighter por padrão."
         )
 
+    @staticmethod
+    def _app_stellar_ctx() -> str:
+        """The wallet the app creates on the phone. Empty when the feature is off or on a bot channel."""
+        account = app_stellar_wallet.get()
+        if account is None:
+            return ""
+        state = (
+            f"The user's in-app Stellar wallet is {account}. For its balance call stellar_get_balance."
+            if account else
+            "The user has no in-app Stellar wallet yet: they create it in the Wallet tab, with the "
+            "'Create Stellar wallet' button (they must be signed in)."
+        )
+        return (
+            "\n\nSTELLAR IN THIS APP (overrides anything above about Stellar and Freighter):\n"
+            f"{state}\n"
+            "- It runs on Stellar TESTNET: the USDC there is test money with no real value. Arc is mainnet, with "
+            "real USDC. Always name the network and never add the two balances together.\n"
+            "- The key is created and kept on the phone; Xiaolee cannot see or use it. Xiaolee pays the network "
+            "fees, so the user needs no XLM and 0 XLM is normal.\n"
+            "- NEVER mention Freighter, a navbar or connecting an external Stellar wallet: the app has none.\n"
+            "- Today the app can create, recover and show this wallet. Escrow screens, sending, swaps and anchor "
+            "deposits on Stellar are not available in the app yet: say so if asked."
+        )
+
     def _is_stellar_context(self, text: str) -> bool:
         """Detect if the message refers to Stellar chain."""
         lowered = text.lower()
@@ -718,7 +742,7 @@ class OrchestrationService:
             + (f"\n\nPUBLICAR NAS REDES:\n{social_chat_tools.SOCIAL_PROMPT}" if self._social_on(stellar_wallet) else "")
             + (f"\n\nRADAR DE TENDÊNCIAS:\n{radar_chat_tools.RADAR_PROMPT}" if self._radar_on(stellar_wallet) else "")
             + (f"\n\nPERGUNTAS NO CHAT:\n{ask_chat_tools.ASK_PROMPT}" if settings.ask_cards_enabled else "")
-            + f"\n\n{_APP_MAP}"
+            + f"\n\n{_APP_MAP}{self._app_stellar_ctx()}"
         )
 
     def _make_stellar_executor(
@@ -991,6 +1015,16 @@ class OrchestrationService:
                 return json.dumps({"ready_to_claim": True, "campaign_id": campaign_id, "amount": amount, "token": token})
 
             if tool_name == "stellar_get_balance":
+                in_app = app_stellar_wallet.get()
+                if in_app is not None:
+                    if not in_app:
+                        return json.dumps({"error": "no_wallet", "message": "No Stellar wallet yet. The user "
+                                           "creates it in the Wallet tab, with 'Create Stellar wallet'."})
+                    balance = await self.stellar.get_balance(in_app)
+                    captured["actions"].append("stellar_balance")
+                    captured["execution"] = {"chain": "stellar", "wallet": in_app, "xlm": balance.xlm,
+                                             "assets": balance.assets, "network": balance.network}
+                    return json.dumps(captured["execution"])
                 if not stellar_wallet:
                     return json.dumps({"error": "no_wallet",
                                        "message": "Nenhuma carteira Freighter conectada. Peça ao usuário para conectar."})
@@ -1127,10 +1161,12 @@ class OrchestrationService:
         social = social_chat_tools.SOCIAL_TOOLS if cls._social_on(stellar_wallet) else []
         social = [*social, *(radar_chat_tools.RADAR_TOOLS if cls._radar_on(stellar_wallet) else [])]
         social = [*social, *(ask_chat_tools.ASK_TOOLS if settings.ask_cards_enabled else [])]
-        if not evm_wallet:
+        in_app = app_stellar_wallet.get() is not None  # that swap is signed in Freighter, which the app does not have
+        if not evm_wallet and not in_app:
             return [*STELLAR_AGENT_TOOLS, *social]
-        tools = [t for t in STELLAR_AGENT_TOOLS if stellar_wallet or t["function"]["name"] != "stellar_swap_quote"]
-        return [*tools, ARC_SWAP_TOOL, *social]
+        tools = [t for t in STELLAR_AGENT_TOOLS
+                 if (stellar_wallet and not in_app) or t["function"]["name"] != "stellar_swap_quote"]
+        return [*tools, *([ARC_SWAP_TOOL] if evm_wallet else []), *social]
 
     async def _execute_agentic(self, text: str, user_id: str, history: list = None,
                                platform: str = "web") -> Dict[str, Any]:
@@ -1171,6 +1207,11 @@ class OrchestrationService:
         # Intents do agente Arc/Circle desviam ANTES do caminho agêntico: o loop
         # Claude do chat só tem tools Stellar e responderia genérico ("help").
         arc_intent = self._detect_arc_intent(self._clean_text(text))
+        # `check_budget` answers with OUR treasury. A user with a connected wallet who asks for a balance means
+        # their own: the agentic path reads it with arc_get_usdc_balance.
+        if (arc_intent and arc_intent.action == "check_budget" and self._extract_evm_wallet_from_note(text)
+                and not re.search(r"budget|treasury|tesouraria|campanha|campaign|or[çc]amento", text.lower())):
+            arc_intent = None
 
         # 🤖 Agentic path (Claude) — falls back to the Gemini state machine on error.
         if self.claude_engine is not None and arc_intent is None:
