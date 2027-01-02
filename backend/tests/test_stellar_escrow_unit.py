@@ -5,9 +5,11 @@ could trap or steal funds; the verifier must flag all of them.
 """
 
 import copy
+import time
 
 import pytest
-from stellar_sdk import Account, Asset, Keypair, TransactionBuilder
+from types import SimpleNamespace
+from stellar_sdk import Account, Asset, Keypair, Server, TransactionBuilder, TransactionEnvelope
 from stellar_sdk.exceptions import NotFoundError
 from stellar_sdk.signer import Signer
 
@@ -37,9 +39,12 @@ def ctx():
         "thresholds": {"low_threshold": 2, "med_threshold": 2, "high_threshold": 2},
         "balances": [
             {"asset_type": "credit_alphanum4", "asset_code": "USDC", "asset_issuer": issuer,
-             "limit": "100.0000000", "balance": "0.0000000"},
+             "limit": "100.0000000", "balance": "0.0000000", "is_authorized": True},
             {"asset_type": "native", "balance": "0.0000000"},
         ],
+        "subentry_count": 4,
+        "flags": {"auth_required": False, "auth_revocable": False, "auth_immutable": False},
+        "num_sponsoring": 0,
     }
     return dict(brand=brand, creator=creator, sponsor=sponsor, escrow=escrow, usd=usd, other=other,
                 refund_xdr=refund.to_xdr(), acc=acc)
@@ -75,8 +80,12 @@ ACCOUNT_MUTATIONS = {
     "trustline wrong issuer": lambda a, c: a["balances"][0].update(asset_issuer=c["other"]),
     "second trustline": lambda a, c: a["balances"].append(
         {"asset_type": "credit_alphanum4", "asset_code": "EURC", "asset_issuer": c["other"],
-         "limit": "100.0000000", "balance": "0.0000000"}),
+         "limit": "100.0000000", "balance": "0.0000000", "is_authorized": True}),
     "no trustline": lambda a, c: a["balances"].pop(0),
+    "extra entry (offer or data, blocks the closing)": lambda a, c: a.update(subentry_count=5),
+    "immutable (blocks the closing)": lambda a, c: a["flags"].update(auth_immutable=True),
+    "sponsors others (blocks the closing)": lambda a, c: a.update(num_sponsoring=1),
+    "trustline frozen": lambda a, c: a["balances"][0].update(is_authorized=False),
     "already funded": lambda a, c: a["balances"][0].update(balance="100.0000000"),
 }
 
@@ -151,7 +160,7 @@ def test_funding_refused_close_to_or_after_deadline(ctx, seconds_left, ok):
 
 
 def test_matches_accepts_only_the_exact_tx(ctx):
-    ops = se.close_ops(ctx["creator"], ctx["brand"], ctx["usd"], AMOUNT)
+    ops = se.close_ops(ctx["creator"], ctx["usd"], AMOUNT)
     good = TransactionBuilder(Account(ctx["escrow"], 1), NET, 100)
     for op in ops:
         good.append_operation(op)
@@ -201,3 +210,152 @@ def test_can_receive_and_can_spend(balances, receive, spend):
     server = _Accounts(balances)
     assert se.can_receive(server, "G", _USD, "100") is receive
     assert se.can_spend(server, "G", _USD, "100") is spend
+
+
+@pytest.mark.parametrize("balances,held", [
+    ([_usd_line(balance="100.0000000"), {"asset_type": "native", "balance": "5"}], "100"),
+    ([_usd_line(balance="100.0000000", is_authorized=False)], "100"),  # frozen is not "never funded"
+    ([_usd_line(asset_issuer=Keypair.random().public_key)], "0"),
+])
+def test_balance(balances, held):
+    assert se.balance({"balances": balances}, _USD) == se.Decimal(held)
+
+
+# ── transactions signed by people ────────────────────────────────────────────
+
+def _release(c, **over):
+    p = dict(refund_xdr=c["refund_xdr"], escrow_id=c["escrow"], creator=c["creator"],
+             asset=c["usd"], amount=AMOUNT, deadline=DEADLINE)
+    return se.build_release_tx(**{**p, **over})
+
+
+def test_release_is_deterministic_and_excludes_the_refund(ctx):
+    release, refund = _release(ctx), TransactionEnvelope.from_xdr(ctx["refund_xdr"], NET).transaction
+    tx = release.transaction
+    assert release.hash() == _release(ctx).hash()
+    assert (tx.source.account_id, tx.sequence, tx.fee) == (ctx["escrow"], refund.sequence, 300)
+    bounds = tx.preconditions.time_bounds
+    assert (bounds.min_time, bounds.max_time) == (0, DEADLINE)  # the refund opens at DEADLINE
+    assert refund.preconditions.time_bounds.min_time == DEADLINE
+    assert se.matches(release.to_xdr(), ctx["escrow"], se.close_ops(ctx["creator"], ctx["usd"], AMOUNT))
+
+
+def test_the_brand_account_has_no_part_in_the_release(ctx):
+    """Or the brand could undo its approval by closing its own account."""
+    assert ctx["brand"] not in [getattr(op.destination, "account_id", None)
+                                for op in _release(ctx).transaction.operations if hasattr(op, "destination")]
+
+
+def test_setup_leaves_no_gap_for_brand_and_creator():
+    """They weigh 2 together and may be one person: until the lock, only the escrow key can act."""
+    sponsor, brand, creator, escrow = (Keypair.random() for _ in range(4))
+    sent = []
+
+    class FakeServer:
+        def load_account(self, account):
+            return Account(account, SEQ)
+
+        def submit_transaction(self, bumped):
+            sent.append(bumped.transaction.inner_transaction_envelope.transaction.operations)
+            return {"hash": "h"}
+
+    se.create_escrow(FakeServer(), sponsor, brand.public_key, creator.public_key, _USD, "1", DEADLINE, escrow=escrow)
+    step = [next(op for op in ops if getattr(op, "low_threshold", None)) for ops in sent]
+    got = [(o.master_weight, o.low_threshold, o.med_threshold, o.high_threshold) for o in step]
+    assert got == [(3, 3, 3, 3), (0, 2, 2, 2)]
+
+
+@pytest.mark.parametrize("records,closed", [
+    ([{"type": "account_merge", "account": "GE"}], True),
+    ([{"type": "account_merge", "account": "GOTHER"}], False),  # another account closed into it
+    ([{"type": "payment"}], False), ([], False),
+])
+def test_is_closed(records, closed):
+    calls = SimpleNamespace(call=lambda: {"_embedded": {"records": records}})
+    calls.for_account = calls.order = calls.limit = lambda *a, **k: calls
+    assert se.is_closed(SimpleNamespace(operations=lambda: calls), "GE") is closed
+
+
+def test_release_golden_vector():
+    """Fixed inputs, fixed hashes, computed separately with the JavaScript SDK the app uses: both sides must
+    build the same transaction or nobody can sign."""
+    escrow, brand, creator, issuer = (Keypair.from_raw_ed25519_seed(bytes([i]) * 32).public_key for i in (1, 2, 3, 4))
+    usd = Asset("USDC", issuer)
+    refund = se.build_refund_tx(escrow, SEQ, brand, usd, "12.5", DEADLINE)
+    release = se.build_release_tx(refund.to_xdr(), escrow, creator, usd, "12.5", DEADLINE)
+    assert release.hash_hex() == "fcd3f6438437ee7a225c64779395b0fe96f1b9371dc6beeac939b7fececbad68"
+    assert refund.hash_hex() == "d59a5877b391abe316e083cf4d4f7ec3b2922fe28309d22790082f8a70a42c11"
+
+
+def test_signature_of_keeps_only_a_valid_signature_over_the_expected_tx(ctx):
+    brand, creator = Keypair.random(), Keypair.random()
+    c = {**ctx, "brand": brand.public_key, "creator": creator.public_key}
+    expected, tx = _release(c), _release(c)
+    assert se.signature_of(tx.to_xdr(), expected, brand.public_key) is None
+    tx.sign(creator)
+    tx.signatures[0].signature_hint = brand.signature_hint()  # hints prove nothing
+    assert se.signature_of(tx.to_xdr(), expected, brand.public_key) is None
+    tx.sign(brand)
+    signature = se.signature_of(tx.to_xdr(), expected, brand.public_key)
+    assert signature == brand.sign(expected.hash())
+    other = _release(c, amount="99")
+    other.sign(brand)
+    assert se.signature_of(other.to_xdr(), expected, brand.public_key) is None  # valid, but of another tx
+    tx.transaction.sequence += 1  # changed after signing: the signature is still valid over `expected`
+    assert se.signature_of(tx.to_xdr(), expected, brand.public_key) is None
+    out = se.with_signatures(expected, {brand.public_key: signature})
+    assert [(s.signature_hint, s.signature) for s in out.signatures] == [(brand.signature_hint(), signature)]
+
+
+def test_fund_tx_gives_people_five_minutes(ctx, monkeypatch):
+    monkeypatch.setattr(Server, "load_account", lambda self, a: Account(a, SEQ))
+    tx = se.build_fund_tx(Server(), ctx["brand"], ctx["escrow"], ctx["usd"], AMOUNT, DEADLINE)
+    assert tx.transaction.sequence == SEQ + 1
+    assert 295 <= tx.transaction.preconditions.time_bounds.max_time - time.time() <= 300
+    assert se.expected_fund_tx(tx.to_xdr(), ctx["brand"], ctx["escrow"], ctx["usd"], AMOUNT, DEADLINE).hash() == tx.hash()
+    assert se.expected_fund_tx("garbage", ctx["brand"], ctx["escrow"], ctx["usd"], AMOUNT, DEADLINE) is None
+
+
+def test_fund_tx_is_never_valid_after_the_deadline(ctx, monkeypatch):
+    monkeypatch.setattr(Server, "load_account", lambda self, a: Account(a, SEQ))
+    args = (ctx["brand"], ctx["escrow"], ctx["usd"], AMOUNT)
+    deadline = int(time.time()) + 100
+    tx = se.build_fund_tx(Server(), *args, deadline)
+    assert tx.transaction.preconditions.time_bounds.max_time == deadline
+    assert se.expected_fund_tx(tx.to_xdr(), *args, deadline).hash() == tx.hash()
+    assert se.expected_fund_tx(tx.to_xdr(), *args, deadline - 1) is None
+
+
+class _Transactions:
+    def __init__(self, record):
+        self.record = record
+
+    def transactions(self):
+        return self
+
+    def transaction(self, _):
+        return self
+
+    def call(self):
+        if self.record is None:
+            raise NotFoundError(type("R", (), {"status_code": 404, "text": "", "json": lambda s=None: {}})())
+        return self.record
+
+
+@pytest.mark.parametrize("record,expected", [
+    (None, None),
+    ({"hash": "inner", "successful": True, "fee_bump_transaction": {"hash": "outer"}}, (True, "outer")),
+    ({"hash": "plain", "successful": True}, (True, "plain")),  # someone sent the refund without a fee-bump
+    ({"hash": "x", "successful": False}, (False, "x")),
+])
+def test_tx_result(record, expected):
+    assert se.tx_result(_Transactions(record), "x") == expected
+
+
+def test_submit_skips_the_memo_check():
+    """The flag is set by the destination: a brand could block its own refund (and every later one)."""
+    class S:
+        def submit_transaction(self, tx, skip_memo_required_check=False):
+            assert skip_memo_required_check
+            return {"hash": "h"}
+    assert se.submit(S(), None) == "h"

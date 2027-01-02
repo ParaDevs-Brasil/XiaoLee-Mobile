@@ -1,9 +1,12 @@
-# Native Stellar Milestone Escrow (Instawards Deliverable 1)
+# Native Stellar Milestone Escrow
 
 Code: `backend/server/integrations/stellar_escrow.py` (Stellar logic, no I/O besides Horizon)
 and `backend/server/stellar_escrow_routes.py` (API + refund job).
+App: `mobile/src/lib/stellar/escrow*.ts` (checks and signing on the phone), `mobile/src/app/reserved/` (screens).
+Assistant: `backend/server/stellar_chat_tools.py` (reads and prepares; it never signs or sends).
 Tests: `test_stellar_escrow_unit.py` and `test_stellar_escrow_routes.py` (offline, run in CI),
-`test_stellar_escrow_testnet.py` (real Stellar Testnet, opt-in).
+`test_stellar_escrow_testnet.py` (real Stellar Testnet, opt-in); `test_stellar_chat_tools.py`;
+`mobile/src/lib/stellar/escrow*.test.ts` (run with `npm test` in `mobile/`).
 Threat model draft: [THREAT_MODEL.md](THREAT_MODEL.md).
 Test build of the app: [TEST_BUILD.md](TEST_BUILD.md).
 
@@ -21,24 +24,43 @@ Off unless `STELLAR_ESCROW_ENABLED=true` and `STELLAR_ESCROW_SPONSOR_SECRET` is 
 | `POST /v1/stellar/escrows` | brand (logged in, Stellar wallet registered) | creates the escrow (steps 1-2); body `creator_account`, `amount`, `deadline`, optional `campaign_id` |
 | `GET /v1/stellar/escrows` | logged in | escrows where I am the brand or the creator |
 | `GET /v1/stellar/escrows/{account}` | anyone | rules, refund XDR, status, tx hashes, Stellar Expert link |
-| `POST /v1/stellar/escrows/{account}/tx` | brand (`fund`), brand or creator (`release`) | unsigned tx to sign on the device; `fund` only after on-chain verification passes |
-| `POST /v1/stellar/escrows/{account}/submit` | same | Xiaolee fee-bumps and submits the signed tx, only if it is exactly the expected one |
+| `POST /v1/stellar/escrows/{account}/tx` | brand (`fund`, `approve`), creator (`release`) | unsigned tx to sign on the device, only after the on-chain checks pass |
+| `POST /v1/stellar/escrows/{account}/submit` | same | the same tx, signed. `approve` stores the brand's signature and sends nothing; `fund` and `release` are fee-bumped and submitted |
+
+**Two people, two phones.** The release needs both signatures, so it is always the same transaction: it can be
+rebuilt offline from the published refund (same sequence, valid only until the deadline). The brand signs it when it
+approves; the creator signs it to receive, and only then does it go to the network. The approval alone moves nothing,
+and the brand cannot undo it: the release pays the creator and closes the escrow into the creator's account, so it
+does not need the brand's account to exist.
 
 `/tx` and `/submit` first check on Horizon that the transaction can succeed (the brand holds the
 USDC; the creator can receive it) and answer `409` otherwise: a transaction that fails inside a
 ledger would cost a fee and burn the escrow sequence used by the refund (threat model T17).
+Xiaolee submits its own copy of the expected transaction, carrying only the signatures it verified.
 
-A lifespan job submits the pre-authorized refund of funded escrows after the deadline (waiting
-while the brand cannot receive it)
-(`STELLAR_ESCROW_REFUND_CHECK_S`, default 60 s). Status: `created → funded → released | refunded`
-(`closed` if the account was closed outside the API). The chain is the source of truth.
+**Lost answers.** The hash is stored before sending. If the network does not answer, the API says `503 pending`, and
+the next request or the job finds the result by the hash. No answer is never read as a result.
+
+**Errors:** `{"error": code, "message": text}`. Codes: `wallet_required`, `creator_not_ready`, `insufficient_usdc`,
+`verification_failed`, `wrong_status`, `not_approved`, `deadline_passed`, `rejected` (409); `too_many_open`,
+`daily_limit` (429); `pending`, `unavailable` (503); `invalid_transaction` (400); `not_found` (404, also for
+non-parties); `invalid_input` (422).
+
+**Status:** `created → funded → released | refunded`. `expired`: never funded before the deadline. `closed`: closed
+by a transaction we could not identify. The chain is the source of truth, and a final status needs proof from it:
+"not found" alone is never read as closed.
+
+A lifespan job (`STELLAR_ESCROW_REFUND_CHECK_S`, default 60 s) settles lost answers and submits the pre-authorized
+refund of funded escrows after the deadline. A refund that cannot happen yet (the brand cannot receive it, or the
+issuer froze the money) waits and is retried less and less often, up to once an hour.
 
 | Env | Default | |
 |---|---|---|
 | `STELLAR_ESCROW_ENABLED` | `false` | feature flag |
 | `STELLAR_ESCROW_SPONSOR_SECRET` | — | dedicated key; pays reserves and fees, never a signer |
 | `STELLAR_ESCROW_USDC_ISSUER` | Circle Testnet USDC | |
-| `STELLAR_ESCROW_MAX_UNFUNDED` | `3` | open unfunded escrows per brand (each holds ~3 XLM of reserves) |
+| `STELLAR_ESCROW_MAX_UNFUNDED` | `3` | unfunded escrows per brand in a day (each holds ~3 XLM of reserves) |
+| `STELLAR_ESCROW_MAX_PER_DAY` | `50` | new escrows per day, all brands (and 10 attempts per user, failed ones included) |
 
 ## How to run the tests
 
@@ -46,7 +68,7 @@ while the brand cannot receive it)
 cd backend
 # offline (CI): verifier mutations, tx matching, API rules, refund job (<5 s)
 ../.venv/bin/pytest tests/test_stellar_escrow_unit.py tests/test_stellar_escrow_routes.py --no-cov -q
-# Testnet: every unauthorized attempt, release, refund, and the whole flow through the API (~3 min)
+# Testnet: every unauthorized attempt, release, refund, and the whole flow through the API (~6 min)
 RUN_STELLAR_TESTNET=1 ../.venv/bin/pytest tests/test_stellar_escrow_testnet.py --no-cov -q -s
 ```
 
@@ -60,10 +82,10 @@ checked on https://stellar.expert/explorer/testnet.
 
 | Step | Function | Signs | Fee |
 |---|---|---|---|
-| 1. Create: sponsored account with 0 XLM, USDC trustline limited to the amount, brand w1 + creator w1, thresholds 2/2/2 | `create_escrow` | Xiaolee (sponsor) + escrow key | fee-bump, Xiaolee |
-| 2. Lock: pre-authorized refund as signer (w2), master weight 0 | `create_escrow` | escrow key (last use) + Xiaolee for the reserve only, see deviation D-2 | fee-bump, Xiaolee |
-| 3. Fund: the app verifies the escrow on-chain, then the brand pays exactly the amount | `verify_escrow`, `build_fund_tx`, `submit_signed` | brand | fee-bump, Xiaolee |
-| 4a. Release: pay creator, remove trustline, close account | `build_release_tx`, `submit_signed` | brand + creator | fee-bump, Xiaolee |
+| 1. Create: sponsored account with 0 XLM, USDC trustline limited to the amount, brand w1 + creator w1, thresholds 3/3/3 until step 2 | `create_escrow` | Xiaolee (sponsor) + escrow key | fee-bump, Xiaolee |
+| 2. Lock: pre-authorized refund as signer (w2), master weight 0, thresholds 2/2/2 | `create_escrow` | escrow key (last use) + Xiaolee for the reserve only, see deviation D-2 | fee-bump, Xiaolee |
+| 3. Fund: the app verifies the escrow on-chain, then the brand pays exactly the amount | app `verifyEscrow`, `verify_escrow`, `build_fund_tx` | brand | fee-bump, Xiaolee |
+| 4a. Release: pay creator, remove trustline, close account; valid only until the deadline | `build_release_tx` | brand (approve), then creator | fee-bump, Xiaolee |
 | 4b. Refund: pre-authorized, valid only after the deadline; pays brand, closes account | `submit_refund` | nobody | fee-bump, Xiaolee |
 
 ## SOW conformance matrix
@@ -110,17 +132,30 @@ before deadline · refund after release · release after refund.
   It adds no weight on the escrow (Xiaolee is not a signer), which the Testnet
   battery proves. Removing it would require the escrow to hold XLM, which
   contradicts "users never need XLM". To be stated in the threat model.
-- **D-3 (pending, mobile):** Annex A step 3 says "the app checks on-chain".
-  The check exists in the backend (`verify_escrow`) and is pure
-  (`check_escrow_account`), and the API refuses to build the fund tx if it
-  fails, but the trust-minimizing version must run on the device, against
-  Horizon, before the brand signs. To be ported to the mobile app in week 2-3.
+- **D-4 (stricter than the text):** Annex A sets the thresholds to 2 in step 1. They are 3 until step 2, which sets
+  them to 2 in the same transaction that locks the account. Brand + creator weigh 2 and may be one person, who could
+  otherwise act between the two steps and leave Xiaolee's reserves locked. The locked account is the one in Annex A.
+- **D-3 (fixed):** Annex A step 3 says "the app checks on-chain". The phone now reads the accounts from Horizon
+  itself, rebuilds every transaction and compares the hash before each signature, so a compromised backend cannot
+  make it sign anything else. The backend keeps the same checks.
 
-## Open items for deliverable 1
+## Open items
 
-- Creator USDC trustline must exist before release (sponsored by Xiaolee, D2).
-- Brand wallet registration with proof of key ownership (sets `users.stellar_wallet`, D2).
 - Mainnet decision on atomic funding (threat model T8-T10).
+
+## Testnet evidence (2027-01-02, two-step release)
+
+Brand and creator sign as separate users, in separate steps.
+
+| Run | Escrow account | 1 create | 2 lock | 3 fund | 4 close |
+|---|---|---|---|---|---|
+| API: approve, then release | [`GCENBO…ZPYR`](https://stellar.expert/explorer/testnet/account/GCENBOE5URP2R7RSXXFGTLZ53DVE5GVLVOPDB6FIW32BQF6ZEBO6ZPYR) | [`c726798f…`](https://stellar.expert/explorer/testnet/tx/c726798fd465df8b43358f0af67d9dd0c47e9c6394019f8d2691fe1e65f7ce2b) | [`bc48c005…`](https://stellar.expert/explorer/testnet/tx/bc48c005cea2f8df05e4a6bc0173a7b1bef155292b4c461afb4fb60aceb6e91c) | [`0e952cc5…`](https://stellar.expert/explorer/testnet/tx/0e952cc5e5c73f48ba0e502a78e79af797fb20b08fe23d97d60db6240d0030e2) | [`64dff25a…`](https://stellar.expert/explorer/testnet/tx/64dff25ab81c170703f0fd3c105cc18a2edeb1e38bbe4525f72dbc60703976a7) |
+| API: lost answers, recovered | [`GA7YDY…UOT6`](https://stellar.expert/explorer/testnet/account/GA7YDY2XY225IUKTBZGEZPGINOWGXWZ5FAZPT6OJLQSTYAUTIDDMUOT6) | [`bc92beda…`](https://stellar.expert/explorer/testnet/tx/bc92beda35c678e7c3778b82d08b943a4d71e2cca8cbe97568ed3cdb3203c497) | [`e4498bbe…`](https://stellar.expert/explorer/testnet/tx/e4498bbe6dc9f7c8cb75fc28c806f9f256d1e5c9f68b688432cb6ebd0b3434a3) | [`0857fa11…`](https://stellar.expert/explorer/testnet/tx/0857fa1129fcae9a7bd9e8a87acb05bbb334149427e088876bcead1387e892d0) | [`c03e2c26…`](https://stellar.expert/explorer/testnet/tx/c03e2c2628e9e7b57398d22ccc9fcfa47ebc66eeffcfa4939bf5bdf4972143cf) |
+| API: refund (job) | [`GBR665…KS6H`](https://stellar.expert/explorer/testnet/account/GBR665IUXGC4O2GTBXBNFVKWLAHWBU5TTHKVD437MW5TCVTHUASOKS6H) | [`35e64f36…`](https://stellar.expert/explorer/testnet/tx/35e64f3660fb366f9d2451ed5ac443755f58c8d6c014aaf367829c573038c9e7) | [`1730d79e…`](https://stellar.expert/explorer/testnet/tx/1730d79ed655ba1a339cf35f0d194a6c210d67bb4023cf3614b449c5a0ea35a6) | [`66c48db6…`](https://stellar.expert/explorer/testnet/tx/66c48db6a1dc1d661e38512e7fcaa8f14eb8b22dcd0d637dc90272937b0867cc) | [`91c3ea6d…`](https://stellar.expert/explorer/testnet/tx/91c3ea6d4a9db0e6254546f7470955c4364490221bd17dcbf612147354c0b3ed) |
+| Battery: release | [`GDCYJK…FBHZ`](https://stellar.expert/explorer/testnet/account/GDCYJKK4TXX2CHCAQ5IG75R2TJKVWZQNP4LGRAGUGZYYPTJSFJMXFBHZ) | [`5e069be9…`](https://stellar.expert/explorer/testnet/tx/5e069be9797d1fa54500ea294bd5bc3ed9ddd9f379c09284049ea6d7404fb261) | [`077f9839…`](https://stellar.expert/explorer/testnet/tx/077f98392fa12cb42f69f130005a4fe07cf1705747ca12130bcd8b5b86e3edc1) | [`e84beb20…`](https://stellar.expert/explorer/testnet/tx/e84beb201f876b3d9ced9a085fc6f0103fb6486a129178ae1562bc998c1840ec) | [`8f2091fe…`](https://stellar.expert/explorer/testnet/tx/8f2091fe1662faf93dd87ca304b13c0f335fd98d00d5f5e67f092577a75e2391) |
+| Battery: refund | [`GALPSM…ZXOY`](https://stellar.expert/explorer/testnet/account/GALPSMY44RANLEEDLOUMDBDHRLSGYRCVBDS6BHWGRSZYX6J4ZBFKZXOY) | [`0b0bd90f…`](https://stellar.expert/explorer/testnet/tx/0b0bd90fe7f342821e1e276a5cebbfbe6430f32aa7fcf41704328f5f377331a0) | [`6ef238d0…`](https://stellar.expert/explorer/testnet/tx/6ef238d0063c6ab07b8ca4d822a3f586bc7372dc0848dc994b46a67d7bd31ef6) | [`3315de4c…`](https://stellar.expert/explorer/testnet/tx/3315de4c1f0d6e2d4ab7a90c0b07ad1f5eb434b82962ee78dce86567010deb2f) | [`718b6ec9…`](https://stellar.expert/explorer/testnet/tx/718b6ec9477dd854712b40272dfdbe8af801c0b49f1d88bcfd97dd17a3058a78) |
+
+A release sent after the deadline is refused with `tx_too_late` before any ledger, and the refund still works.
 
 ## Testnet evidence (2026-12-22, after the pre-check fixes)
 
@@ -140,9 +175,10 @@ after the deadline was then rejected with `tx_bad_seq`. The API now refuses to s
 Each run uses fresh accounts. Every escrow has the same 4 transactions:
 1 create (sponsored account, trustline, signers, thresholds), 2 lock (pre-auth refund, master 0),
 3 fund (brand pays), 4 close (pay + remove trustline + accountMerge). All fee-bumped by the sponsor.
-Attack attempts (wrong signers, early refund, overpay, ...) are rejected by the network before
-reaching a ledger (`tx_bad_auth`, `tx_too_early`, `op_line_full`), so they have no explorer link;
-they are asserted in `test_stellar_escrow_testnet.py`.
+Attack attempts (wrong signers, early refund, ...) are rejected by the network before reaching a
+ledger (`tx_bad_auth`, `tx_too_early`), so they have no explorer link. The extra deposit does reach
+one and is recorded as failed (`op_line_full`) on the escrow's page. All attempts
+are asserted in `test_stellar_escrow_testnet.py`.
 
 | Run | Escrow account | 1 create | 2 lock | 3 fund | 4 close |
 |---|---|---|---|---|---|

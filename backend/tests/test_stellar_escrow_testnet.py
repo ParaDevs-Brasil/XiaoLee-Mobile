@@ -18,7 +18,7 @@ os.environ.setdefault("ENCRYPTION_KEY", "route-test-encryption-key-xxxxxx")
 import httpx
 import pytest
 from stellar_sdk import Asset, Keypair, Server, TransactionBuilder
-from stellar_sdk.exceptions import BadRequestError, NotFoundError
+from stellar_sdk.exceptions import BadRequestError, ConnectionError as StellarConnectionError, NotFoundError
 
 from server.integrations import stellar_escrow as se
 
@@ -84,7 +84,7 @@ def _setup(env, deadline_secs):
     acc = _acc(s["server"], setup.escrow_id)
     assert _bal(s["server"], setup.escrow_id, "XLM") == "0.0000000"
     assert acc["num_sponsored"] > 0 and acc["sponsor"] == s["sponsor"].public_key
-    fund = se.build_fund_tx(s["server"], s["brand"].public_key, setup.escrow_id, s["usd"], AMOUNT)
+    fund = se.build_fund_tx(s["server"], s["brand"].public_key, setup.escrow_id, s["usd"], AMOUNT, deadline)
     fund.sign(s["brand"])
     print(f"fund={se.submit_signed(s['server'], fund.to_xdr(), s['sponsor'])}")
     assert _bal(s["server"], setup.escrow_id) == "100.0000000"
@@ -96,6 +96,11 @@ def _escrow_tx(env, eid, *ops):
     for op in ops:
         b = op(b)
     return b.set_timeout(60).build()
+
+
+def _release(env, setup):
+    return se.build_release_tx(setup.refund_xdr, setup.escrow_id, env["creator"].public_key,
+                               env["usd"], AMOUNT, setup.deadline)
 
 
 def _try(env, tx, *signers):
@@ -116,7 +121,7 @@ def test_release_path_and_every_unauthorized_attempt(env):
         return lambda b: b.append_payment_op(dest, usd, AMOUNT)
 
     _rejected("extra deposit of 1 USDC", lambda: _try(
-        env, se.build_fund_tx(server, brand.public_key, eid, usd, "1"), brand), "op_line_full")
+        env, se.build_fund_tx(server, brand.public_key, eid, usd, "1", setup.deadline), brand), "op_line_full")
 
     for name, signers, dest in [
         ("Xiaolee (sponsor) alone takes funds", [sponsor], sponsor.public_key),
@@ -151,7 +156,7 @@ def test_release_path_and_every_unauthorized_attempt(env):
               "tx_too_early")
     assert _bal(server, eid) == "100.0000000"
 
-    rel = se.build_release_tx(server, eid, brand.public_key, creator.public_key, usd, AMOUNT)
+    rel = _release(env, setup)
     print(f"RELEASE   brand+creator: {_try(env, rel, brand, creator)}")
     assert _bal(server, creator.public_key) == "100.0000000"
     with pytest.raises(NotFoundError):
@@ -169,11 +174,15 @@ def test_refund_path_after_deadline(env, monkeypatch):
     s = env
     server, sponsor, brand, creator, usd = s["server"], s["sponsor"], s["brand"], s["creator"], s["usd"]
     before = _bal(server, brand.public_key)
-    setup, _ = _setup(env, 20)
-    rel = se.build_release_tx(server, setup.escrow_id, brand.public_key, creator.public_key, usd, AMOUNT)
+    setup, _ = _setup(env, 45)
+    rel = _release(env, setup)
     rel.sign(brand)
     rel.sign(creator)
-    time.sleep(30)
+    time.sleep(max(0, setup.deadline + 10 - time.time()))
+    seq = int(_acc(server, setup.escrow_id)["sequence"])
+    _rejected("release after the deadline (signed by both)",
+              lambda: se.submit_signed(server, rel.to_xdr(), sponsor), "tx_too_late")
+    assert int(_acc(server, setup.escrow_id)["sequence"]) == seq  # refused before the ledger: the refund still works
     print(f"REFUND    no signatures, submitted by Xiaolee: {se.submit_refund(server, setup.refund_xdr, sponsor)}")
     assert _bal(server, brand.public_key) == before
     _rejected("release after refund (already signed by both)",
@@ -190,7 +199,7 @@ def test_release_that_fails_on_chain_kills_the_refund(env, monkeypatch):
     server, sponsor, brand, usd = env["server"], env["sponsor"], env["brand"], env["usd"]
     creator = Keypair.random()  # exists, but has no USDC trustline
     httpx.get("https://friendbot.stellar.org", params={"addr": creator.public_key}, timeout=60).raise_for_status()
-    setup, _ = _setup(dict(env, creator=creator), 20)
+    setup, _ = _setup(dict(env, creator=creator), 60)
     eid = setup.escrow_id
     # the pre-checks, against real Horizon records
     assert not se.can_receive(server, creator.public_key, usd, AMOUNT)  # no trustline
@@ -200,7 +209,7 @@ def test_release_that_fails_on_chain_kills_the_refund(env, monkeypatch):
     assert se.get_account(server, Keypair.random().public_key) is None
 
     seq = int(_acc(server, eid)["sequence"])
-    rel = se.build_release_tx(server, eid, brand.public_key, creator.public_key, usd, AMOUNT)
+    rel = _release(dict(env, creator=creator), setup)
     rel.sign(brand)
     rel.sign(creator)
     print(f"FAILED    release without trustline: {se.fee_bump(rel, sponsor, NET).hash_hex()}")
@@ -208,7 +217,7 @@ def test_release_that_fails_on_chain_kills_the_refund(env, monkeypatch):
               lambda: se.submit_signed(server, rel.to_xdr(), sponsor), "op_no_trust")
     assert int(_acc(server, eid)["sequence"]) == seq + 1  # consumed although it failed
 
-    time.sleep(30)
+    time.sleep(max(0, setup.deadline + 10 - time.time()))
     _rejected("refund after a failed release", lambda: se.submit_refund(server, setup.refund_xdr, sponsor),
               "tx_bad_seq")
     assert _bal(server, eid) == "100.0000000"  # money only leaves if brand and creator sign again
@@ -271,17 +280,64 @@ async def test_api_end_to_end(env, db_session, monkeypatch):
         assert r.status_code == 200, r.text
         return r.json()
 
+    def refused(eid, action, headers, status, code):
+        r = client.post(f"/v1/stellar/escrows/{eid}/tx", headers=headers, json={"action": action})
+        assert (r.status_code, r.json()["detail"]["error"]) == (status, code), r.text
+        print(f"API refuses {action}: {code}")
+
     try:
-        # release: brand funds on its device; brand and creator each sign the release on theirs
+        # release: the brand funds and later approves on its phone; the creator releases on another one
         eid = create(3600)
         print(f"API escrow (release) {eid}")
         assert do(eid, "fund", hb, s["brand"])["status"] == "funded"
         assert _bal(s["server"], eid) == "100.0000000"
+        print(f"API fund {client.get(f'/v1/stellar/escrows/{eid}').json()['fund_tx_hash']}")
         creator_before = float(_bal(s["server"], s["creator"].public_key))
-        v = do(eid, "release", hc, s["brand"], s["creator"])
+        refused(eid, "release", hc, 409, "not_approved")
+        refused(eid, "approve", hc, 404, "not_found")
+        seq = _acc(s["server"], eid)["sequence"]
+        assert do(eid, "approve", hb, s["brand"])["approved"]
+        assert _acc(s["server"], eid)["sequence"] == seq and _bal(s["server"], eid) == "100.0000000"  # nothing sent
+        time.sleep(65)  # longer than the old 60 s window: two people do not sign at the same time
+        v = do(eid, "release", hc, s["creator"])
         print(f"API release {v['close_tx_hash']}")
         assert v["status"] == "released"
         assert float(_bal(s["server"], s["creator"].public_key)) == creator_before + 100
+
+        # the real lookup, by the fee-bump hash and by the hash both people signed
+        row = await routes._get(db_session, eid)
+        for h in (v["close_tx_hash"], routes._release_tx(row).hash_hex()):
+            assert se.tx_result(s["server"], h) == (True, v["close_tx_hash"])
+        assert se.tx_result(s["server"], row.refund_hash) is None
+
+        # lost answers: the network confirms, our side never hears about it
+        real = se.submit
+
+        def lost(server, bumped):
+            real(server, bumped)
+            raise StellarConnectionError("read timed out")
+        down = lambda *a: (_ for _ in ()).throw(StellarConnectionError("down"))  # noqa: E731
+        eid3 = create(3600)
+        print(f"API escrow (lost answers) {eid3}")
+        for action, headers, kp, after in (("fund", hb, s["brand"], "funded"), ("release", hc, s["creator"], "released")):
+            if action == "release":
+                do(eid3, "approve", hb, s["brand"])
+            xdr = client.post(f"/v1/stellar/escrows/{eid3}/tx", headers=headers, json={"action": action}).json()["unsigned_xdr"]
+            body = {"action": action, "signed_xdr": sign(xdr, kp)}
+            with monkeypatch.context() as m:
+                m.setattr(se, "submit", lost)
+                m.setattr(se, "tx_result", down)
+                r = client.post(f"/v1/stellar/escrows/{eid3}/submit", headers=headers, json=body)
+            assert (r.status_code, r.json()["detail"]["error"]) == (503, "pending"), r.text
+            if action == "fund":  # settled by the job
+                await routes.refund_due(db_session, s["server"], s["sponsor"])
+            else:                 # settled by the retry of the app
+                r = client.post(f"/v1/stellar/escrows/{eid3}/submit", headers=headers, json=body)
+                assert r.status_code == 200, r.text
+            pub = client.get(f"/v1/stellar/escrows/{eid3}").json()
+            tx_hash = pub["fund_tx_hash" if action == "fund" else "close_tx_hash"]
+            print(f"API lost {action} recovered {tx_hash}")
+            assert pub["status"] == after and se.tx_result(s["server"], tx_hash) == (True, tx_hash)
 
         # refund: funded escrow past its deadline is refunded by the job, with no signatures
         eid2 = create(25)
@@ -289,7 +345,7 @@ async def test_api_end_to_end(env, db_session, monkeypatch):
         do(eid2, "fund", hb, s["brand"])
         brand_before = float(_bal(s["server"], s["brand"].public_key))
         time.sleep(30)
-        assert await routes.refund_due(db_session, s["server"], s["sponsor"], s["usd"]) == 1
+        assert await routes.refund_due(db_session, s["server"], s["sponsor"]) == 1
         pub = client.get(f"/v1/stellar/escrows/{eid2}").json()
         print(f"API refund {pub['close_tx_hash']}")
         assert pub["status"] == "refunded"

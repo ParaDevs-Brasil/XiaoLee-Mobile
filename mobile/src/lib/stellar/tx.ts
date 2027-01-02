@@ -1,7 +1,7 @@
 /**
- * Checks and signs the only two transactions the app accepts: the key ownership challenge (SEP-10) and the
- * sponsored account setup. The backend is treated as possibly malicious: network, domain and USDC issuer
- * are constants defined here, never taken from the response.
+ * Checks and signs the only two transactions accepted to open the wallet: the key ownership challenge (SEP-10) and
+ * the sponsored account setup. Reserved payments (`escrow.ts`) use the exported helpers. The backend is treated as
+ * possibly malicious: network, domain and USDC issuer are constants defined here, never taken from the response.
  *
  * Besides checking the fields, each function rebuilds the expected transaction and requires the SAME hash. Whatever
  * we forgot to check (memo, preconditions, extra signers, trustline limit) changes the hash and is rejected.
@@ -41,11 +41,12 @@ export interface UnsignedTx {
 /** The transaction is not the expected one. The message is technical, for logs; it does not go to the screen. */
 export class TxRefused extends Error {}
 
-function check(ok: boolean, reason: string): asserts ok {
+export function check(ok: boolean, reason: string): asserts ok {
   if (!ok) throw new TxRefused(reason);
 }
 
-function parse(input: UnsignedTx, us: string, nowS: number): Transaction {
+/** Our network and a plain transaction; everything else about it is still unchecked. */
+export function decode(input: UnsignedTx): Transaction {
   check(input.network_passphrase === NETWORK_PASSPHRASE, 'network');
   let tx: Transaction | FeeBumpTransaction;
   try {
@@ -54,19 +55,28 @@ function parse(input: UnsignedTx, us: string, nowS: number): Transaction {
     throw new TxRefused('malformed');
   }
   check(!(tx instanceof FeeBumpTransaction), 'fee bump');
-  // Only a G... account: an M... one could be our own account in disguise.
-  check(StrKey.isValidEd25519PublicKey(tx.source) && tx.source !== us, 'source');
+  return tx;
+}
 
+/** Valid now and only for a short time: a signed transaction must not be kept to be sent much later. */
+export function checkWindow(tx: Transaction, nowS: number): void {
   const min = Number(tx.timeBounds?.minTime ?? NaN);
   const max = Number(tx.timeBounds?.maxTime ?? NaN);
   check(min <= nowS + CLOCK_SKEW_S, 'not valid yet');
   check(max >= nowS - CLOCK_SKEW_S, 'expired');
   check(max <= nowS + CLOCK_SKEW_S + MAX_WINDOW_S, 'valid for too long');
+}
+
+function parse(input: UnsignedTx, us: string, nowS: number): Transaction {
+  const tx = decode(input);
+  // Only a G... account: an M... one could be our own account in disguise.
+  check(StrKey.isValidEd25519PublicKey(tx.source) && tx.source !== us, 'source');
+  checkWindow(tx, nowS);
   return tx;
 }
 
 /** Rebuilds the transaction with only what is expected and requires a hash identical to the received one. */
-function requireSameHash(tx: Transaction, operations: xdr.Operation[]): void {
+export function requireSameHash(tx: Transaction, operations: xdr.Operation[]): void {
   let expected: string;
   try {
     const previous = (BigInt(tx.sequence) - BigInt(1)).toString();

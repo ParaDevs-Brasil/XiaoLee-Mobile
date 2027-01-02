@@ -12,6 +12,8 @@ features (no smart contract). Follows Annex A of the approved Instawards SOW:
     3. Fund     the app verifies the escrow on-chain (verify_escrow), then the
                 brand pays exactly the milestone amount.
     4a. Release brand + creator sign: pay creator, drop trustline, merge.
+                Deterministic (build_release_tx), so they can sign at different
+                times; valid only until the deadline.
     4b. Refund  pre-authorized tx, anyone submits it after the deadline.
 
 Every transaction is wrapped in a fee-bump paid by Xiaolee (the sponsor).
@@ -27,13 +29,15 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from stellar_sdk import (
     AccountMerge,
     Account,
     Asset,
     ChangeTrust,
+    DecoratedSignature,
+    FeeBumpTransactionEnvelope,
     Keypair,
     Network,
     Payment,
@@ -41,12 +45,13 @@ from stellar_sdk import (
     TransactionBuilder,
     TransactionEnvelope,
 )
-from stellar_sdk.exceptions import NotFoundError
+from stellar_sdk.exceptions import BadSignatureError, NotFoundError
 from stellar_sdk.signer import Signer
 
 BASE_FEE = 100
 FEE_BUMP_BASE_FEE = 10_000  # per op, in stroops; Testnet surge pricing headroom
-TX_TIMEOUT = 60
+TX_TIMEOUT = 60  # setup transactions, signed and sent at once by the backend
+USER_TX_TIMEOUT = 300  # a person reads, confirms and signs on the phone
 MIN_FUNDING_WINDOW = 600  # seconds between funding and the refund deadline
 TESTNET = Network.TESTNET_NETWORK_PASSPHRASE
 
@@ -82,13 +87,14 @@ def fund_ops(escrow_id: str, asset: Asset, amount: str) -> list:
     return [Payment(destination=escrow_id, asset=asset, amount=amount)]
 
 
-def close_ops(pay_to: str, brand: str, asset: Asset, amount: str) -> list:
+def close_ops(pay_to: str, asset: Asset, amount: str) -> list:
     """Annex A 4a/4b: pay `pay_to` (creator on release, brand on refund), remove the
-    trustline, close the account into the brand (sponsored reserves go back to Xiaolee)."""
+    trustline, close the account (sponsored reserves go back to Xiaolee). It closes into whoever is paid: if the
+    release needed the brand's account, the brand could undo an approval by closing it."""
     return [
         Payment(destination=pay_to, asset=asset, amount=amount),
         ChangeTrust(asset=asset, limit="0"),
-        AccountMerge(destination=brand),
+        AccountMerge(destination=pay_to),
     ]
 
 
@@ -96,7 +102,7 @@ def build_refund_tx(escrow_id: str, sequence: int, brand: str, asset: Asset, amo
                     deadline: int, passphrase: str = TESTNET) -> TransactionEnvelope:
     """Refund pre-authorized at setup. `sequence` is the escrow's seq after the lock tx (it uses +1)."""
     b = _builder(Account(escrow_id, sequence), passphrase).add_time_bounds(min_time=deadline, max_time=0)
-    for op in close_ops(brand, brand, asset, amount):
+    for op in close_ops(brand, asset, amount):
         b.append_operation(op)
     return b.build()
 
@@ -120,7 +126,8 @@ def create_escrow(
     escrow = escrow or Keypair.random()
     eid = escrow.public_key
 
-    # Step 1. Master weight 2 is temporary so step 2 can be authorized by the escrow key.
+    # Step 1. Thresholds are 3 until step 2: brand + creator (weight 2) may be one person, who could otherwise
+    # break step 2 and leave our reserves locked. Only the escrow key acts on the account until it is locked.
     a = (
         _builder(server.load_account(sponsor.public_key), passphrase)
         .append_begin_sponsoring_future_reserves_op(sponsored_id=eid)
@@ -128,7 +135,7 @@ def create_escrow(
         .append_change_trust_op(asset=asset, limit=amount, source=eid)
         .append_ed25519_public_key_signer(account_id=brand, weight=1, source=eid)
         .append_ed25519_public_key_signer(account_id=creator, weight=1, source=eid)
-        .append_set_options_op(master_weight=2, low_threshold=2, med_threshold=2, high_threshold=2, source=eid)
+        .append_set_options_op(master_weight=3, low_threshold=3, med_threshold=3, high_threshold=3, source=eid)
         .append_end_sponsoring_future_reserves_op(source=eid)
         .set_timeout(TX_TIMEOUT)
         .build()
@@ -144,7 +151,7 @@ def create_escrow(
         _builder(Account(eid, seq), passphrase)
         .append_begin_sponsoring_future_reserves_op(sponsored_id=eid, source=sponsor.public_key)
         .append_pre_auth_tx_signer(pre_auth_tx_hash=refund.hash(), weight=2)
-        .append_set_options_op(master_weight=0)
+        .append_set_options_op(master_weight=0, low_threshold=2, med_threshold=2, high_threshold=2)
         .append_end_sponsoring_future_reserves_op()
         .set_timeout(TX_TIMEOUT)
         .build()
@@ -167,7 +174,7 @@ def check_refund_tx(refund_xdr: str, escrow_id: str, brand: str, asset: Asset, a
                     deadline: int, passphrase: str = TESTNET) -> List[str]:
     """Offline check that the published refund does exactly what Annex A step 4b says."""
     problems = []
-    if not matches(refund_xdr, escrow_id, close_ops(brand, brand, asset, amount), passphrase):
+    if not matches(refund_xdr, escrow_id, close_ops(brand, asset, amount), passphrase):
         problems.append("refund is not [pay brand the amount, remove trustline, close into brand] from the escrow")
     tx = TransactionEnvelope.from_xdr(refund_xdr, passphrase).transaction
     tb = tx.preconditions.time_bounds if tx.preconditions else None
@@ -204,10 +211,18 @@ def check_escrow_account(acc: dict, refund_xdr: str, brand: str, creator: str, s
     lines = [b for b in acc["balances"] if b["asset_type"] != "native"]
     if (len(lines) != 1 or lines[0].get("asset_code") != asset.code
             or lines[0].get("asset_issuer") != asset.issuer
+            or lines[0].get("is_authorized") is not True
             or Decimal(lines[0]["limit"]) != Decimal(amount)):
-        problems.append("trustline is not exactly one USDC line limited to the milestone amount")
+        problems.append("trustline is not exactly one authorized USDC line limited to the milestone amount")
     elif Decimal(lines[0]["balance"]) != 0:
         problems.append("escrow already holds funds")
+    # Release and refund both end by closing the account. Any of these makes that fail, and the money stays locked.
+    if acc.get("subentry_count") != 4:  # 1 USDC line + 3 signers
+        problems.append("account has extra entries (an offer or a data entry)")
+    if acc.get("flags", {}).get("auth_immutable") is not False:
+        problems.append("account is immutable and cannot be closed")
+    if acc.get("num_sponsoring") != 0:
+        problems.append("account sponsors others and cannot be closed")
     return problems
 
 
@@ -251,22 +266,99 @@ def can_spend(server: Server, account: str, asset: Asset, amount: str) -> bool:
                               - Decimal(b.get("selling_liabilities", "0"))) >= Decimal(amount)
 
 
-def build_unsigned(server: Server, source: str, ops: list, passphrase: str = TESTNET) -> TransactionEnvelope:
-    """Unsigned tx for the device to sign (fund: brand; release: brand + creator)."""
-    b = _builder(server.load_account(source), passphrase)
-    for op in ops:
+def balance(acc: dict, asset: Asset) -> Decimal:
+    """What a Horizon account record holds of `asset`, even if it is frozen (unlike `_line`)."""
+    return sum((Decimal(b["balance"]) for b in acc["balances"]
+                if (b.get("asset_code"), b.get("asset_issuer")) == (asset.code, asset.issuer)), Decimal(0))
+
+
+def is_closed(server: Server, account: str) -> bool:
+    """Proof that the account was closed. "Not found" alone can come from a proxy or a server that is behind."""
+    last = server.operations().for_account(account).order(desc=True).limit(1).call()["_embedded"]["records"]
+    return bool(last) and last[0]["type"] == "account_merge" and last[0]["account"] == account
+
+
+def refund_asset(refund_xdr: str, passphrase: str = TESTNET) -> Asset:
+    """The asset an escrow was created with, whatever the current settings say."""
+    return TransactionEnvelope.from_xdr(refund_xdr, passphrase).transaction.operations[0].asset
+
+
+def tx_result(server: Server, tx_hash: str) -> Optional[Tuple[bool, str]]:
+    """(successful, hash to show) of a transaction in a ledger; None if the network does not know it.
+    Horizon also finds a fee-bumped transaction by its inner hash, whoever paid the fee."""
+    try:
+        tx = server.transactions().transaction(tx_hash).call()
+    except NotFoundError:
+        return None
+    return tx["successful"], (tx.get("fee_bump_transaction") or tx)["hash"]
+
+
+def _fund_tx(brand: str, sequence: int, escrow_id: str, asset: Asset, amount: str, max_time: int,
+             passphrase: str) -> TransactionEnvelope:
+    b = _builder(Account(brand, sequence - 1), passphrase).add_time_bounds(min_time=0, max_time=max_time)
+    for op in fund_ops(escrow_id, asset, amount):
         b.append_operation(op)
-    return b.set_timeout(TX_TIMEOUT).build()
+    return b.build()
 
 
-def build_fund_tx(server: Server, brand: str, escrow_id: str, asset: Asset, amount: str,
+def build_fund_tx(server: Server, brand: str, escrow_id: str, asset: Asset, amount: str, deadline: int,
                   passphrase: str = TESTNET) -> TransactionEnvelope:
-    return build_unsigned(server, brand, fund_ops(escrow_id, asset, amount), passphrase)
+    """Unsigned tx for the brand to sign on its device. Never valid after the deadline."""
+    sequence = server.load_account(brand).sequence + 1
+    max_time = min(int(time.time()) + USER_TX_TIMEOUT, deadline)
+    return _fund_tx(brand, sequence, escrow_id, asset, amount, max_time, passphrase)
 
 
-def build_release_tx(server: Server, escrow_id: str, brand: str, creator: str, asset: Asset,
-                     amount: str, passphrase: str = TESTNET) -> TransactionEnvelope:
-    return build_unsigned(server, escrow_id, close_ops(creator, brand, asset, amount), passphrase)
+def expected_fund_tx(signed_xdr: str, brand: str, escrow_id: str, asset: Asset, amount: str, deadline: int,
+                     passphrase: str = TESTNET) -> Optional[TransactionEnvelope]:
+    """The only fund tx we accept with the sequence and expiry of `signed_xdr`; the caller compares hashes.
+    None if it never expires or expires too late: it could land after the deadline."""
+    try:
+        tx = TransactionEnvelope.from_xdr(signed_xdr, passphrase).transaction
+        max_time = tx.preconditions.time_bounds.max_time
+        if not 0 < max_time <= min(time.time() + USER_TX_TIMEOUT, deadline):
+            return None
+        return _fund_tx(brand, tx.sequence, escrow_id, asset, amount, max_time, passphrase)
+    except Exception:  # not a transaction, no time bounds, impossible numbers
+        return None
+
+
+def build_release_tx(refund_xdr: str, escrow_id: str, creator: str, asset: Asset, amount: str,
+                     deadline: int, passphrase: str = TESTNET) -> TransactionEnvelope:
+    """Annex A step 4a, built offline and always the same, so brand and creator can sign at different times.
+    It uses the refund's sequence (they exclude each other) and dies at the deadline, before the refund opens:
+    a late release is refused before any ledger and burns nothing."""
+    sequence = TransactionEnvelope.from_xdr(refund_xdr, passphrase).transaction.sequence
+    b = _builder(Account(escrow_id, sequence - 1), passphrase).add_time_bounds(min_time=0, max_time=deadline)
+    for op in close_ops(creator, asset, amount):
+        b.append_operation(op)
+    return b.build()
+
+
+def signature_of(signed_xdr: str, expected: TransactionEnvelope, account: str) -> Optional[bytes]:
+    """`account`'s valid signature if the envelope carries exactly the `expected` transaction, else None.
+    The hash covers every field; hints prove nothing, so each signature is verified."""
+    try:
+        envelope = TransactionEnvelope.from_xdr(signed_xdr, expected.network_passphrase)
+        if envelope.hash() != expected.hash():
+            return None
+    except Exception:  # any malformed input
+        return None
+    key = Keypair.from_public_key(account)
+    for s in envelope.signatures:
+        try:
+            key.verify(expected.hash(), s.signature)
+            return s.signature
+        except BadSignatureError:
+            continue
+    return None
+
+
+def with_signatures(tx: TransactionEnvelope, signatures: Dict[str, bytes]) -> TransactionEnvelope:
+    """`tx` carrying only these signatures (account -> signature). An extra one would be tx_bad_auth_extra."""
+    tx.signatures = [DecoratedSignature(Keypair.from_public_key(a).signature_hint(), sig)
+                     for a, sig in signatures.items()]
+    return tx
 
 
 def matches(signed_xdr: str, source: str, ops: list, passphrase: str = TESTNET) -> bool:
@@ -280,10 +372,15 @@ def matches(signed_xdr: str, source: str, ops: list, passphrase: str = TESTNET) 
     ]
 
 
+def submit(server: Server, bumped: FeeBumpTransactionEnvelope) -> str:
+    # The SDK's memo check (SEP-29) reads a flag on the destination: a brand could set it and block its own
+    # refund, and ours are personal wallets that need no memo.
+    return server.submit_transaction(bumped, skip_memo_required_check=True)["hash"]
+
+
 def submit_signed(server: Server, signed_xdr: str, sponsor: Keypair, passphrase: str = TESTNET) -> str:
     """Fee-bump and submit a user-signed tx (fund, release) or the pre-authorized refund."""
-    inner = TransactionEnvelope.from_xdr(signed_xdr, passphrase)
-    return server.submit_transaction(fee_bump(inner, sponsor, passphrase))["hash"]
+    return submit(server, fee_bump(TransactionEnvelope.from_xdr(signed_xdr, passphrase), sponsor, passphrase))
 
 
 def submit_refund(server: Server, refund_xdr: str, sponsor: Keypair, passphrase: str = TESTNET) -> str:
