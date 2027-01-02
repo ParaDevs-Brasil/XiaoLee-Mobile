@@ -52,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.database import get_db_session
 from database.models import UsedPayment
 from database.repository import DatabaseRepository
+from server.caller_trust import unverified_caller
 from server.integrations.arc_client import ArcClient
 from server.settings import settings
 
@@ -245,7 +246,9 @@ async def arc_ai_query(
         raise HTTPException(status_code=400, detail="message is required")
 
     raw_wallet = body.get("arc_wallet", "")  # EVM address 0x...
-    user_id = body.get("user_id", "arc_web_anonymous")
+    # A payment proves that someone paid, not who they are: an id in the body is never used as an account.
+    user_id = "arc_web_anonymous"
+    unverified_caller.set(True)
 
     # Atomically claim payment BEFORE the expensive orchestrator call (TOCTOU fix - SEC-001)
     if _arc_x402_enabled() and x_payment and circle_id:
@@ -268,7 +271,6 @@ async def arc_ai_query(
     from server.app import orchestrator as _orchestrator  # lazy import to avoid circular
     repo = DatabaseRepository(db)
     user = await repo.get_or_create_user("web", user_id)
-    history = await repo.get_user_history(user.id, limit=10)
     await repo.log_dm(user.id, "web", message, message_type="user")
     # As tools de campanha do orchestrator abrem conexão SQLite própria — sem
     # commitar antes, a escrita pendente aqui colide com a delas ("database is
@@ -280,7 +282,8 @@ async def arc_ai_query(
     if raw_wallet and raw_wallet.startswith("0x") and len(raw_wallet) == 42:
         text_with_ctx = f"[System Note: Arc EVM wallet {raw_wallet}] {message}"
 
-    result = await _orchestrator.execute(text_with_ctx, user_id, history=history)
+    # Payers share one guest account, so there is no history that is theirs.
+    result = await _orchestrator.execute(text_with_ctx, user_id, history=[])
     await repo.log_dm(user.id, "web", result["reply_text"], message_type="bot")
 
     await db.commit()

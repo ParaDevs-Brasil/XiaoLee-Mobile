@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.database import get_db_session
 from database.models import UsedPayment
 from database.repository import DatabaseRepository
+from server.caller_trust import unverified_caller
 from server.integrations.stellar_adapter import StellarAdapter
 
 LOG = logging.getLogger(__name__)
@@ -197,7 +198,9 @@ async def ai_query(
         raise HTTPException(status_code=400, detail="message is required")
 
     raw_wallet = body.get("stellar_wallet", "")
-    user_id = body.get("user_id", "stellar_web_anonymous")
+    # A payment proves that someone paid, not who they are: an id in the body is never used as an account.
+    user_id = "stellar_web_anonymous"
+    unverified_caller.set(True)
 
     # Atomically claim payment BEFORE the expensive orchestrator call (TOCTOU fix)
     if _x402_enabled() and x_payment and tx_hash_used:
@@ -220,7 +223,6 @@ async def ai_query(
     from server.app import orchestrator as _orchestrator  # lazy import to avoid circular
     repo = DatabaseRepository(db)
     user = await repo.get_or_create_user("web", user_id)
-    history = await repo.get_user_history(user.id, limit=10)
     await repo.log_dm(user.id, "web", message, message_type="user")
     # As tools de campanha do orchestrator abrem conexão SQLite própria — sem
     # commitar antes, a escrita pendente aqui colide com a delas ("database is
@@ -232,7 +234,8 @@ async def ai_query(
     if raw_wallet and raw_wallet.startswith("G") and len(raw_wallet) == 56:
         text_with_ctx = f"[System Note: Stellar wallet {raw_wallet}] {message}"
 
-    result = await _orchestrator.execute(text_with_ctx, user_id, history=history)
+    # Payers share one guest account, so there is no history that is theirs.
+    result = await _orchestrator.execute(text_with_ctx, user_id, history=[])
     await repo.log_dm(user.id, "web", result["reply_text"], message_type="bot")
 
     await db.commit()
