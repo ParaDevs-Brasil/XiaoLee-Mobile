@@ -26,7 +26,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -86,7 +85,7 @@ def _misconfigured(name: str) -> HTTPException:
     return HTTPException(503, "the Stellar wallet is not available right now")
 
 
-def _gate() -> tuple[Server, Keypair, Asset]:
+async def _gate() -> tuple[Server, Keypair, Asset]:
     try:
         return escrow_routes._ctx()
     except ValueError:  # the SDK puts a malformed secret in the error text: never let it reach the logs
@@ -107,10 +106,10 @@ router = APIRouter(prefix="/v1/stellar/wallet", tags=["stellar-wallet"])
 
 
 async def _horizon(fn, *args):
-    """Read from Horizon. Any error (down, rate limited) = 503, never a guess."""
+    """Read from Horizon. Any error (down, rate limited, not JSON) = 503, never a guess."""
     try:
-        return await run_in_threadpool(fn, *args)
-    except BaseRequestError as e:
+        return await escrow_routes.in_thread(fn, *args)
+    except (BaseRequestError, ValueError) as e:
         raise _unavailable(e)
 
 
@@ -269,7 +268,7 @@ def setup_ops(account: str, asset: Asset, create: bool) -> list:
 
 
 def _build_setup(server: Server, sponsor: str, ops: list) -> TransactionEnvelope:
-    # Own builder: se.build_unsigned allows 60 s, short for someone reading a summary and confirming.
+    # Own builder: se._builder leaves the time limit open; 60 s, as in the escrow setup, is short for someone reading a summary and confirming.
     b = TransactionBuilder(server.load_account(sponsor), se.TESTNET, se.BASE_FEE)
     for op in ops:
         b.append_operation(op)
@@ -360,7 +359,7 @@ async def setup_submit(body: SignedTx, ctx: tuple = Depends(_gate), user: User =
 
     tx.sign(sponsor)
     try:
-        tx_hash = await run_in_threadpool(se.submit_signed, server, tx.to_xdr(), sponsor)
+        tx_hash = await escrow_routes.in_thread(se.submit_signed, server, tx.to_xdr(), sponsor)
     except BaseRequestError as e:
         codes = (getattr(e, "extras", None) or {}).get("result_codes") or {}
         if not isinstance(e, BadRequestError) or not codes:  # unknown result: the app asks again
