@@ -568,10 +568,14 @@ class StellarEscrow(Base):
     deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     refund_xdr: Mapped[str] = mapped_column(Text)
     refund_hash: Mapped[str] = mapped_column(String(64))
-    status: Mapped[str] = mapped_column(String(16), default='created', index=True)  # created | funded | released | refunded | closed
+    status: Mapped[str] = mapped_column(String(16), default='created', index=True)  # created | funded | released | refunded | expired | closed
     setup_tx_hashes: Mapped[str] = mapped_column(Text)                              # "hashA,hashB"
     fund_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     close_tx_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    brand_signature: Mapped[Optional[str]] = mapped_column(String(88), nullable=True)  # base64, over the release tx
+    # Set = a transaction was sent and its result is unknown (its hash is in fund_/close_tx_hash);
+    # after this time it can no longer land. The status is the only thing that confirms a hash.
+    pending_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class StellarWallet(Base):
