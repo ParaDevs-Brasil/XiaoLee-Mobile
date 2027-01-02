@@ -60,6 +60,7 @@ import { usePrivyWallet } from '@/lib/wallet';
 import { AnimatedAvatar } from '@/components/animated-avatar';
 import { AskCard } from '@/components/chat-ask-card';
 import { CampaignsCard } from '@/components/chat-campaigns-card';
+import { EscrowCard, escrowFrom, type CardEscrow } from '@/components/chat-escrow-card';
 import { InsightsCard } from '@/components/chat-insights-card';
 import { PostDraftCard } from '@/components/chat-post-draft';
 import { PostOptions } from '@/components/chat-post-options';
@@ -223,6 +224,8 @@ interface Message {
   radar?: CardRadar;
   /** Campanhas listadas (`execution.campaign_ids`, tool `list_campaigns`): cartões ao vivo para entrar sem sair do chat. */
   campaigns?: CardCampaigns;
+  /** Reserved payment step ready to review (`execution.escrow`, tool `stellar_escrow_prepare`). Not kept in history. */
+  escrow?: CardEscrow;
   /** Perguntas da Xiaolee (por enquanto só a prévia de dev: ver `DEMOS`). */
   ask?: CardAsk;
   /** Link do post, quando já publicado. */
@@ -635,10 +638,11 @@ export default function ChatScreen() {
       const radar = radarFrom(result.execution);
       const ask = askFrom(result.execution);
       const campaigns = campaignsFrom(result.execution);
+      const escrow = process.env.EXPO_PUBLIC_STELLAR_ENABLED === 'true' ? escrowFrom(result.execution) : undefined;
       const storedAt = new Date().toISOString();
       setMessages((current) => [
         ...current,
-        { id: `x${Date.now()}`, author: 'xiaolee', text: reply, time: now(), transfer, claim, swap, post, insights, draft, options, radar, campaigns, ask, storedAt },
+        { id: `x${Date.now()}`, author: 'xiaolee', text: reply, time: now(), transfer, claim, swap, post, insights, draft, options, radar, campaigns, ask, escrow, storedAt },
       ]);
       // O texto gravado é o mesmo que foi para a bolha, fallback incluído —
       // o histórico não deve divergir do que a tela mostrou. Os cards vão junto:
@@ -1255,6 +1259,11 @@ function Bubble({
     {message.campaigns ? (
       <View style={styles.askRow}>
         <CampaignsCard campaigns={message.campaigns} />
+      </View>
+    ) : null}
+    {message.escrow ? (
+      <View style={styles.askRow}>
+        <EscrowCard escrow={message.escrow} />
       </View>
     ) : null}
     {message.ask ? (
