@@ -1,7 +1,7 @@
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ErrorState, Skeleton } from '@/components/feedback';
-import { IconCheck, IconCopy } from '@/components/icons';
+import { IconCheck, IconChevronRight, IconCopy } from '@/components/icons';
 import { SectionCard } from '@/components/section-card';
 import { useCopyAddress } from '@/components/wallet-address-card';
 import { Fonts, Radius, Spacing } from '@/constants/theme';
@@ -24,6 +24,8 @@ export interface StellarBalanceCardProps {
   onCreate: () => void;
   onRecover: () => void;
   onRetry: () => void;
+  /** Opens reserved payments; shown only with the wallet ready. */
+  onOpenReserved?: () => void;
 }
 
 export function StellarBalanceCard({
@@ -34,6 +36,7 @@ export function StellarBalanceCard({
   onCreate,
   onRecover,
   onRetry,
+  onOpenReserved,
 }: StellarBalanceCardProps) {
   const styles = useStyles();
 
@@ -118,6 +121,7 @@ export function StellarBalanceCard({
               </View>
             )}
             {account ? <StellarAddressChip address={account} /> : null}
+            {onOpenReserved ? <ReservedLink onPress={onOpenReserved} /> : null}
           </View>
         );
       }
@@ -213,6 +217,22 @@ function StellarAddressChip({ address }: { address: string }) {
   );
 }
 
+function ReservedLink({ onPress }: { onPress: () => void }) {
+  const colors = useTheme();
+  const styles = useStyles();
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [styles.link, pressed && styles.pressed]}
+      accessibilityRole="button"
+      accessibilityLabel="Reserved payments, Stellar testnet"
+    >
+      <Text style={styles.linkText}>Reserved payments</Text>
+      <IconChevronRight size={16} color={colors.ink3} />
+    </Pressable>
+  );
+}
+
 const useStyles = makeStyles((colors) => ({
   stack: { gap: Spacing.two + 2 },
   invite: { gap: Spacing.three },
@@ -270,5 +290,15 @@ const useStyles = makeStyles((colors) => ({
   chipDone: { backgroundColor: colors.successSoft, borderColor: colors.successBorder },
   chipText: { fontFamily: Fonts.mono, fontSize: 13, color: colors.ink2 },
   chipTextDone: { color: colors.success },
+  link: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 44,
+    paddingHorizontal: Spacing.three - 2,
+    borderRadius: Radius.md,
+    backgroundColor: colors.bg,
+  },
+  linkText: { fontFamily: Fonts.bold, fontSize: 13, color: colors.ink },
   pressed: { opacity: 0.7 },
 }));

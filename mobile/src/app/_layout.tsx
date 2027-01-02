@@ -120,6 +120,10 @@ function RootNavigator() {
         <Stack.Screen name="wallet/activity" options={{ headerShown: false }} />
         <Stack.Screen name="wallet/breakdown" options={{ headerShown: false }} />
         <Stack.Screen name="transactions" options={{ headerShown: false }} />
+        {/* Reserved payments (Stellar testnet); these redirect to the wallet with the flag off. */}
+        <Stack.Screen name="reserved/index" options={{ headerShown: false }} />
+        <Stack.Screen name="reserved/new" options={{ presentation: 'modal', title: 'Reserve a payment' }} />
+        <Stack.Screen name="reserved/[account]" options={{ headerShown: false }} />
         <Stack.Screen name="history" options={{ headerShown: false }} />
         <Stack.Screen name="marketplace" options={{ headerShown: false }} />
         <Stack.Screen name="creators/index" options={{ headerShown: false }} />

@@ -99,7 +99,7 @@ function passkeyStop(status: PasskeyFailure): Stop {
 }
 
 /** `ApiError` fields, without importing the HTTP client (which pulls in React Native). */
-const apiError = (error: unknown) =>
+export const apiError = (error: unknown) =>
   (error ?? {}) as { status?: number | null; isNetworkError?: boolean; code?: string | null };
 
 function toStop(error: unknown): Stop {
